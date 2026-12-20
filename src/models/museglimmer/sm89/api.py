@@ -8,6 +8,7 @@ import re
 import time
 from pathlib import Path
 
+from jinja2.exceptions import TemplateError
 from fastapi import FastAPI, Request
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -114,14 +115,18 @@ def prepare(media, req, api, context, count=False):
         inputs, tools, names, extra = None, None, {}, ""
     else:
         msgs, tools, names, effort, extra = template(req, api)
-        text = media.tokenizer.apply_chat_template(
-            msgs,
+        options = dict(
             tools=tools,
-            tokenize=False,
             add_generation_prompt=True,
             reasoning_effort=effort,
             response_format=req.get("response_format"),
         )
+        if any(m.get("role") == "tool" for m in msgs):
+            # Basalt's frontend already ordered the results and removed wire IDs.
+            # Its Glimmer renderer names each result after the corresponding call.
+            text = MuseGlimmer().template(media.tokenizer.chat_template).render(msgs, **options)
+        else:
+            text = media.tokenizer.apply_chat_template(msgs, tokenize=False, **options)
         ids, inputs = media.prepare(text + extra, msgs)
     if not ids or len(ids) > context or min(ids) < 0 or max(ids) >= 202048:
         raise ValueError("invalid or oversized input")
@@ -368,7 +373,16 @@ def app_for(engine, media, aliases, key):
             engine.submit(turn.job)
         except queue.Full:
             return error(429, "request queue full")
-        except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, OSError):
+        except (
+            TemplateError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            IndexError,
+            OverflowError,
+            OSError,
+        ):
             return error(400, "invalid request, media or token budget")
         except RuntimeError:
             return error(503, "model unavailable")

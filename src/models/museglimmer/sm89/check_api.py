@@ -174,6 +174,26 @@ def check(folder, aliases, key):
                 ).json()["choices"][0]["finish_reason"]
                 == "tool_calls"
             )
+            calls = [
+                dict(id=cid, type="function", function=dict(name=name, arguments="{}"))
+                for cid, name in (("a", "read_sensor"), ("b", "read_other"))
+            ]
+            results = [
+                dict(role="tool", tool_call_id="b", content="second_result"),
+                dict(role="tool", tool_call_id="a", content="first_result"),
+            ]
+            followup = dict(
+                body, messages=msgs + [dict(role="assistant", content="", tool_calls=calls)] + results
+            )
+            tokens = post("/tokenize", followup).json()["tokens"]
+            history = media.tokenizer.decode(tokens, skip_special_tokens=False)
+            assert (
+                history.index("<|start|>tool read_sensor<|message|>")
+                < history.index("first_result")
+                < history.index("<|start|>tool read_other<|message|>")
+                < history.index("second_result")
+            )
+            print("out-of-order tool results restored with names OK", flush=True)
             print("auto, named and streaming tools with typed arguments OK", flush=True)
             fixture.answer = " to=user<|message|>Blue<|eot|>"
             buf = io.BytesIO()
