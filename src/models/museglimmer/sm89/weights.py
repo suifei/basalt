@@ -24,7 +24,7 @@ def bounds(rank, heads):
 def check_config(folder, draft):
     config = json.loads((folder / "config.json").read_text(encoding="utf8"))
     cfg = config if draft else config["text_config"]
-    expected = dict(hidden_size=H, intermediate_size=F, vocab_size=V, head_dim=D,
+    expected = dict(max_position_embeddings=1048576, hidden_size=H, intermediate_size=F, vocab_size=V, head_dim=D,
                     num_attention_heads=32, num_key_value_heads=8 if draft else 2,
                     num_hidden_layers=5 if draft else 52, sliding_window=2048,
                     rms_norm_eps=1e-5, attention_bias=False, hidden_act="silu")
@@ -35,6 +35,7 @@ def check_config(folder, draft):
                         layer_rope_theta=[500000., 500000., 500000., 0] * 13,
                         layer_types=(["sliding_attention"] * 3 + ["full_attention"]) * 13)
     else:
+        expected["layer_types"] = ["sliding_attention"] * 5
         d = cfg["dflash_config"]
         if (d["block_size"], d["mask_token_id"], tuple(d["target_layer_ids"]),
             d["conv_kernel_size"], d["conv_group_size"], d["selector_rank"],

@@ -20,3 +20,20 @@ extern "C" int sm89_scratch(int rows, int vocab) {
     return int(bk::row_logprobs_scratch_floats(rows, vocab) + rows * (bk::kLogprobStride + 1)
                + bk::candidate_path_pair_floats(rows, 16));
 }
+
+// Each row holds 16 (id bits, raw logit) pairs from the four shards.
+// Subtracting a row's logsumexp adds the same constant to every candidate.
+// This entry only performs a greedy walk; its confidence is not exported.
+extern "C" int sm89_shortlist(const float* rows, const float* hidden, const uint16_t* pred,
+                              const uint16_t* succ, const int32_t* anchor, int32_t* ids, float* scratch,
+                              int n, int slots, cudaStream_t stream) {
+    constexpr int stride = 34;
+    if (slots == 1) {
+        bk::candidate_path(rows, stride, 16, hidden, pred, succ, 256, anchor, n, ids,
+                           scratch, {}, stream, nullptr, nullptr, scratch + n);
+    } else {
+        bk::candidate_path_slots(rows, stride, 16, hidden, pred, succ, 256, anchor, n, ids,
+                                 scratch, slots, n * stride, n * 256, 1, n, stream, {}, nullptr);
+    }
+    return cudaGetLastError();
+}

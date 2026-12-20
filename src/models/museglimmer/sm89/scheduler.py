@@ -1,0 +1,202 @@
+"""One TP group, one scheduler, a bounded FIFO and a request-local reply queue."""
+
+import queue
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+
+import torch
+
+from pages import Pool, WINDOW, pages
+from weights import BLOCK
+
+
+@dataclass(eq=False)
+class Job:
+    ids: list
+    limit: int
+    sampling: tuple
+    media: tuple | None = None
+    salt: str = ""
+    seed: int | None = None
+    output: queue.Queue = field(default_factory=lambda: queue.Queue(512))
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    created: float = field(default_factory=time.monotonic)
+    offset: int = 0
+    generated: int = 0
+    reused: int = 0
+    slot: int = -1
+    first: float = 0.0
+    start: float = 0.0
+    anchor: int = -1
+
+    def send(self, payload):
+        try:
+            self.output.put_nowait(payload)
+        except queue.Full:
+            self.cancelled.set()
+
+
+class Scheduler:
+    def __init__(self, args, dispatch):
+        self.pool = Pool(args.slots, args.budget)
+        self.dispatch = dispatch
+        self.chunk = args.chunk
+        self.context = args.context
+        self.pending = queue.Queue(64)
+        self.active, self.cached = {}, {}
+        self.reading = deque()
+        self.waiting = None
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self.loop, name="muse-scheduler", daemon=True)
+
+    def submit(self, job):
+        if not job.ids or job.limit < 1 or len(job.ids) + job.limit > self.context:
+            raise ValueError("request exceeds context")
+        if self.closed.is_set():
+            raise RuntimeError("worker unavailable")
+        self.pending.put_nowait(job)
+
+    def reserve(self, job):
+        need = len(job.ids) + job.limit
+        # A completed text slot can serve the *entire* previous prompt prefix.
+        # Replay its final token for fresh logits. Never share a live slot.
+        if job.media is None:
+            for slot, (salt, prefix) in reversed(self.cached.items()):
+                if (
+                    salt == job.salt
+                    and len(prefix) <= len(job.ids)
+                    and job.ids[: len(prefix)] == prefix
+                    and pages(need + BLOCK) <= len(self.pool.used[slot])
+                ):
+                    job.offset = job.reused = len(prefix) - 1
+                    del self.cached[slot]
+                    return slot
+        while (entry := self.pool.acquire(need)) is None:
+            if not self.cached:
+                return None
+            victim = next(iter(self.cached))
+            self.pool.release(victim)
+            del self.cached[victim]
+        slot, frames = entry
+        self.dispatch(("bind", slot, frames))
+        return slot
+
+    def admit(self):
+        while True:
+            if self.waiting is None:
+                try:
+                    self.waiting = self.pending.get(timeout=0 if self.active else 0.05)
+                except queue.Empty:
+                    return
+            job = self.waiting
+            if job.cancelled.is_set():
+                self.waiting = None
+                continue
+            slot = self.reserve(job)
+            if slot is None:
+                return
+            job.slot, job.start = slot, time.monotonic()
+            self.active[slot] = job
+            self.reading.append(job)
+            self.waiting = None
+
+    def finish(self, job, reason):
+        del self.active[job.slot]
+        if reason != "cancel" and job.media is None and job.generated + BLOCK <= self.chunk:
+            self.cached[job.slot] = (job.salt, job.ids)
+        else:
+            self.pool.release(job.slot)
+        if reason != "cancel":
+            now = time.monotonic()
+            job.send(
+                dict(
+                    finish=reason,
+                    completion_tokens=job.generated,
+                    reused=job.reused,
+                    timings=dict(
+                        prompt_n=len(job.ids) - job.reused,
+                        predicted_n=job.generated,
+                        queue_ms=1000 * (job.start - job.created),
+                        prompt_ms=1000 * (job.first - job.start),
+                        predicted_ms=1000 * (now - job.first),
+                        prompt_per_second=(len(job.ids) - job.reused) / max(job.first - job.start, 1e-9),
+                        predicted_per_second=(job.generated - 1) / max(now - job.first, 1e-9),
+                    ),
+                )
+            )
+
+    def emit(self, job, tokens):
+        if not job.generated:
+            job.first = time.monotonic()
+        out = []
+        for t in tokens:
+            job.generated += 1
+            job.anchor = t
+            out.append(t)
+            if t in (200001, 200008) or job.generated == job.limit:
+                job.send(out)
+                self.finish(job, "stop" if t in (200001, 200008) else "length")
+                return
+        job.send(out)
+
+    def tick(self):
+        for job in list(self.active.values()):
+            if job.cancelled.is_set():
+                self.finish(job, "cancel")
+        self.admit()
+        batch = [j for j in self.active.values() if j.generated]
+        while self.reading:
+            job = self.reading.popleft()
+            if job.cancelled.is_set():
+                continue
+            off, n = job.offset, len(job.ids)
+            end = min(off + self.chunk, n)
+            vision = None
+            if job.media is not None:
+                idx, emb = job.media
+                a, b = torch.searchsorted(idx, idx.new_tensor([off, end])).tolist()
+                if b > a:
+                    vision = (
+                        (idx[a:b] - off).tolist(),
+                        emb[a:b].contiguous().view(-1).view(torch.uint8).numpy().tobytes(),
+                    )
+            keep = max(0, end - max(off, n - WINDOW))
+            result = self.dispatch(
+                (
+                    "prefill",
+                    job.slot,
+                    off,
+                    job.ids[off:end],
+                    end == n,
+                    keep,
+                    job.sampling,
+                    job.seed,
+                    job.limit,
+                    vision,
+                )
+            )
+            job.offset = end
+            if end == n:
+                self.emit(job, [result])
+            else:
+                self.reading.append(job)
+            break
+        if batch:
+            rows = [(j.slot, len(j.ids) + j.generated - 1, j.anchor, j.sampling) for j in batch]
+            results = self.dispatch(("decode", rows))
+            for job, result in zip(batch, results, strict=True):
+                count = result[0]
+                if not 1 <= count < len(result):
+                    raise RuntimeError("invalid verification count")
+                self.emit(job, result[1 : 1 + count])
+
+    def loop(self):
+        try:
+            while not self.closed.is_set():
+                self.tick()
+        finally:
+            self.closed.set()
+            for job in self.active.values():
+                job.send(None)

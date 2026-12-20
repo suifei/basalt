@@ -48,4 +48,9 @@ def check_gpu(library):
     anchor = torch.tensor([7], device="cuda", dtype=torch.int32)
     chosen = op.select(logits.cuda(), torch.zeros(15,256,device="cuda"), book, anchor)
     assert torch.equal(chosen.cpu(),ids.int())
+    for batch in (1,2):
+        scores, cand = logits.cuda().topk(16)
+        out = op.shortlist(scores.repeat(batch,1), cand.int().repeat(batch,1),
+                           torch.zeros(batch*15,256,device="cuda"), book, anchor.repeat(batch))
+        assert torch.equal(out, chosen.expand(batch,-1))
     print("SM89 parity passed on rank",torch.cuda.current_device(),flush=True)

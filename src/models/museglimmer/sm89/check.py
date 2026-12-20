@@ -8,8 +8,9 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from pages import Cache, MAX_CONTEXT, Pool, PAGE, pages
 from weights import H, V, BF, TP, bounds, load
-from model import Muse, accepted_window, rotate, rope_table, grouped, choose
+from model import Muse, accepted_window, rotate, grouped, choose
 from native import attention_op, Kernels
 
 
@@ -42,22 +43,63 @@ class Reference:
     @staticmethod
     def fa(q, kc, vc, k, v, pos, *args):
         assert k is None and v is None
-        n = q.shape[1]
-        p = int(pos[0]) - n
-        query = torch.arange(p, p+n)[:,None]
-        keys = torch.arange(p+n)[None,:]
-        mask = torch.ones((n,p+n), dtype=torch.bool)
-        if args[8]:
-            mask &= keys <= query
-        if args[9] >= 0:
-            mask &= keys >= query - args[9]
-        def heads(t):
-            return t[:,:p+n].transpose(1,2).float().repeat_interleave(q.shape[2]//kc.shape[2],1)
-        y = F.scaled_dot_product_attention(q.transpose(1,2).float(), heads(kc), heads(vc), attn_mask=mask)
-        return (y.transpose(1,2).to(BF).contiguous(),)
+        table = args[4]
+        out = []
+        for slot in range(len(q)):
+            n = q.shape[1]
+            end = int(pos[slot])
+            query = torch.arange(end-n,end)[:,None]
+            keys = torch.arange(end)[None,:]
+            mask = torch.ones((n,end), dtype=torch.bool)
+            if args[8]:
+                mask &= keys <= query
+            if args[9] >= 0:
+                mask &= keys >= query - args[9]
+            def heads(t):
+                rows = t.index_select(0,table[slot,:pages(end)]).flatten(0,1)[:end]
+                return rows.transpose(0,1).float().repeat_interleave(q.shape[2]//kc.shape[2],0)
+            y = F.scaled_dot_product_attention(q[slot].transpose(0,1).float(), heads(kc), heads(vc), attn_mask=mask)
+            out.append(y.transpose(0,1))
+        return (torch.stack(out).to(BF).contiguous(),)
+
+
+def cache_contracts():
+    budget = 2*(MAX_CONTEXT+PAGE)
+    plan = Cache(MAX_CONTEXT,32,budget,2048,True,"meta")
+    print("TP4 KV per device bytes", plan.nbytes(), "pages", plan.full.shape[2], "ring", plan.ring)
+    # Two independent reservations must round up to a page each.
+    pool = Pool(32,2*(MAX_CONTEXT+PAGE))
+    a, b = pool.acquire(MAX_CONTEXT), pool.acquire(MAX_CONTEXT)
+    assert not set(a[1]).intersection(b[1]) and pool.acquire(1) is None
+    pool.release(a[0])
+    jobs = [pool.acquire(4096) for _ in range(31)]
+    assert all(jobs) and pool.acquire(1) is None
+    for slot, _ in jobs + [b]:
+        pool.release(slot)
+    assert not pool.used and len(set(pool.free)) == 2*pages(MAX_CONTEXT+16)
+    # Exercise the actual address arithmetic up to 1M without allocating 1M dense attention.
+    cache = Cache(MAX_CONTEXT,2,MAX_CONTEXT+PAGE,2048,True,"meta")
+    cache.table = torch.arange(pages(MAX_CONTEXT+16),dtype=torch.int32).repeat(2,1)
+    cache.seq = torch.arange(cache.ring,dtype=torch.int32)
+    cache.offset = torch.arange(cache.chunk,dtype=torch.int32)
+    slots = torch.tensor([1,0],dtype=torch.int32)
+    for p in list(range(0,MAX_CONTEXT,2048))+[2046,2047,2048,2302,2303,4095,65535,MAX_CONTEXT-1]:
+        pos = torch.tensor([p,p//2],dtype=torch.int32)
+        n = 2048 if p%2048==0 else 16
+        loc, full, local = cache.address(slots,pos,n,MAX_CONTEXT)
+        assert torch.equal(full.rows,loc)
+        width = cache.ring*PAGE
+        assert torch.equal(local.rows.view(2,-1),loc.view(2,-1)%width+slots[:,None]*width)
+        assert int(local.lengths.max()) <= width
+        for i in range(2):
+            logical = torch.arange(max(0,int(pos[i])-2047),int(pos[i])+n)
+            rel = logical - (full.lengths[i]-local.lengths[i])
+            assert torch.equal(local.table[i,rel//PAGE]*PAGE+rel%PAGE, logical%width+slots[i]*width)
+    print("page ownership, 32 slots, wrap, stale rows and 1M offsets OK")
 
 
 def contracts(args):
+    cache_contracts()
     assert [bounds(r,2) for r in range(TP)] == [(0,1),(0,1),(1,2),(1,2)]
     assert [bounds(r,32) for r in range(TP)] == [(0,8),(8,16),(16,24),(24,32)]
     for rank in range(TP):
@@ -85,7 +127,7 @@ def contracts(args):
     # be invisible even if high-valued rows remain in the physical storage.
     m = Muse.__new__(Muse)
     m.fa = Reference.fa
-    cache = torch.full((2,1,12,1,128), 999., dtype=BF)
+    cache = torch.full((2,1,PAGE,1,128), 999., dtype=BF)
     cache[:, :, :2].zero_()
     for n, causal in ((5, True), (2, False), (1, True)):
         loc = torch.arange(2,2+n)
@@ -93,11 +135,33 @@ def contracts(args):
         k = torch.zeros(1,n,1,128,dtype=BF)
         v = torch.full_like(k, 3.)
         end = torch.tensor([2+n],dtype=torch.int32)
-        result = m.attend(q,k,v,cache,loc,end,True,causal)
+        from pages import Address
+        addr = Address(loc,end,torch.tensor([[0]],dtype=torch.int32))
+        result = m.attend(q,k,v,cache,addr,True,causal)
         scores = torch.arange(1,n+1) if causal else torch.full((n,),n)
         expected = (3.*scores/(scores+2)).to(BF)
         torch.testing.assert_close(result, expected[:,None].expand_as(result))
     assert cache[1,0,7,0,0] == 999.
+    # Replay an actual local page wrap with different positions, physical pages
+    # and stale rejected values. The valid keys all have constant, distinct values.
+    kv = Cache(8192,2,16384,32,False,"meta")
+    kv.table = torch.arange(kv.table.numel(),dtype=torch.int32).view_as(kv.table)
+    kv.seq = torch.arange(kv.ring,dtype=torch.int32)
+    kv.offset = torch.arange(kv.chunk,dtype=torch.int32)
+    slots = torch.tensor([1,0],dtype=torch.int32)
+    pos = torch.tensor([kv.ring*PAGE-3,257],dtype=torch.int32)
+    _, _, ring = kv.address(slots,pos,16,8192)
+    data = torch.zeros(2,kv.ring*2,PAGE,1,128,dtype=BF)
+    data[1,:kv.ring] = 3.
+    data[1,kv.ring:] = 5.
+    query = torch.zeros(1,32,8,128,dtype=BF)
+    keys = torch.zeros(1,32,1,128,dtype=BF)
+    values = torch.cat((torch.full_like(keys[:,:16],5.),torch.full_like(keys[:,:16],3.)),1)
+    got = m.attend(query,keys,values,data,ring,True,True)
+    torch.testing.assert_close(got,values.view(32,-1).repeat(1,8))
+    draws = torch.tensor([[1.,1.,2.,0.],[1.,1.,2.,.99],[0.,1.,2.,.99],[1.,.4,2.,.99]])
+    equal = torch.tensor([[5,7]],dtype=torch.int32).repeat(4,1)
+    assert choose(torch.zeros(4,2),equal,False,draws).tolist()==[5,7,5,5]
     # A fast mean must never hide one slow decode or an early EOS.
     from bench import summary
     good = dict(prompt=3000, generated=384, prefill_seconds=.59, decode_seconds=2.)
@@ -112,7 +176,7 @@ def contracts(args):
           attention_op()._schema, "CUDA initialized", torch.cuda.is_initialized(), flush=True)
 
 
-def cpu_rank(rank, args, store, ids, outfile):
+def cpu_rank(rank, args, store, ids, outfile, vision):
     torch.set_num_threads(2)
     dist.init_process_group("gloo", init_method=store, rank=rank, world_size=TP)
     try:
@@ -120,22 +184,51 @@ def cpu_rank(rank, args, store, ids, outfile):
             model = Muse.__new__(Muse)
             model.device, model.rank, model.greedy = "cpu", rank, True
             model.native, model.fa = Reference(), Reference.fa
-            model.capacity = len(ids) + 16
-            model.rope = rope_table(model.capacity, "cpu")
-            model.range = torch.arange(model.capacity)
-            model.kv = model.cache(52,1)
             model.m = load(args.model,rank,"cpu")
             model.d = load(args.draft,rank,"cpu",True)
-            model.dk = model.cache(5,2)
-            model.mask = torch.full((15,),201818,dtype=torch.int32)
+            from types import SimpleNamespace
+            model.setup(SimpleNamespace(context=512,chunk=256,slots=2,budget=1100))
+            model.kv.bind(0,[3,2,0])
+            model.kv.bind(1,[4,1])
             ids = torch.tensor(ids,dtype=torch.int32)
             t = torch.tensor([0],dtype=torch.int32)
-            scores, picks = model.forward(ids,t,1)
+            scores, picks = model.forward(ids,t,1,vision=vision)
             # Exercise every draft layer on CPU. The native selector is validated on GPU.
-            model.native.select = lambda x,h,m,a: x.argmax(-1).int()
+            model.native.shortlist = lambda s,i,h,m,a: i[:,0].view(len(a),-1)
             proposal = model.propose(picks[0,:1], t+len(ids))
             assert proposal.shape == (16,) and (proposal>=0).all() and (proposal<V).all()
+            # Reverse live slot order. A batched continuation must preserve both anchors.
+            model.forward(ids.flip(0), t, 1, slots=t+1)
+            model.forward(ids, t, 1, vision=vision)
+            anchors = torch.tensor([50,int(picks[0,0])],dtype=torch.int32)
+            captured = []
+            def record(candidates, settings=None):
+                scores, indices = candidates
+                captured.append((scores[::16].clone(),indices[::16].clone()))
+                return Muse.sample(model,candidates,settings)
+            model.sample = record
+            batch = model.step(anchors, t.expand(2)+len(ids), torch.tensor([1,0],dtype=torch.int32))
+            for i,slot in enumerate((1,0)):
+                single = model.step(anchors[i:i+1], t+len(ids), t+slot)
+                bs, bi = captured[0]
+                ss, si = captured[-1]
+                same = len(set(bi[i].tolist()).intersection(si[0].tolist()))
+                if rank == 0:
+                    print("slot",slot,"batched",bi[i,:4].tolist(),bs[i,:4].tolist(),
+                          "single",si[0,:4].tolist(),ss[0,:4].tolist(),"overlap",same,flush=True)
+                assert batch[i,1].item() == single[0,1].item()
+            # Run the service command boundary, including device draws and media serialization.
+            from worker import Runner
+            runner = Runner(model,True)
+            raw = None if vision is None else (vision[0].tolist(),vision[1].view(torch.uint8).numpy().tobytes())
+            first = runner(("prefill",0,0,ids.tolist(),True,len(ids),(0.,.95,64),17,40,raw))
+            assert first == picks[0,0].item()
+            rows = [(slot,len(ids),int(anchors[i]),(0.,.95,64)) for i,slot in enumerate((1,0))]
+            reply = runner(("decode",rows))
+            assert [r[1] for r in reply] == batch[:,1].tolist()
             if rank == 0:
+                print("service prefill and batched decode agree, first",first,flush=True)
+                print("batched TP4 and single-slot first corrections",batch[:,1].tolist(),flush=True)
                 print("TP4 CPU top5",picks[0,:5].tolist(),scores[0,:5].tolist(),flush=True)
                 Path(outfile).write_text(json.dumps([picks[0].tolist(),scores[0].tolist()]),encoding="utf8")
             assert not torch.cuda.is_initialized()
@@ -143,7 +236,7 @@ def cpu_rank(rank, args, store, ids, outfile):
         dist.destroy_process_group()
 
 
-def reference(folder, ids):
+def reference(folder, ids, vision):
     from safetensors import safe_open
     from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
     torch.set_num_threads(8)
@@ -166,7 +259,10 @@ def reference(folder, ids):
     ref.load_state_dict(weights, strict=True, assign=True)
     ref.eval()
     with torch.inference_mode():
-        last = ref(input_ids=torch.tensor([ids]), use_cache=False).last_hidden_state[0,-1]
+        embed = ref.get_input_embeddings()(torch.tensor([ids]))
+        if vision is not None:
+            embed[0].index_copy_(0,vision[0],vision[1].to(embed.dtype))
+        last = ref(inputs_embeds=embed, use_cache=False).last_hidden_state[0,-1]
         return Reference.cap(F.linear(last,head).float())
 
 
@@ -174,20 +270,32 @@ def cpu_check(args):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     ids = tok.encode("The capital of France is", add_special_tokens=True)
+    vision = None
+    if args.media_forward:
+        from media import Media
+        from serve.engine.image_source import ImageSources
+        from PIL import Image
+        media = Media(args.model, ImageSources(remote_only=True))
+        data = media.processor(text="<|begin_of_text|><|patch|>Color?", images=[Image.new("RGB",(64,64),"blue")],
+                               return_tensors="pt",add_special_tokens=False)
+        ids = data.pop("input_ids")[0].tolist()
+        vision = media.encode(ids,data)
+        print("media rows",vision[0].tolist(),vision[1].shape,flush=True)
+        del media
     if not 1 <= len(ids) <= 24:
         raise ValueError("unexpected probe length")
     with tempfile.TemporaryDirectory() as work:
         dest = Path(work)/"result.json"
-        torch.multiprocessing.spawn(cpu_rank, args=(args,(Path(work)/"store").as_uri(),ids,dest),nprocs=4)
+        torch.multiprocessing.spawn(cpu_rank, args=(args,(Path(work)/"store").as_uri(),ids,dest,vision),nprocs=4)
         picks, scores = json.loads(dest.read_text(encoding="utf8"))
-    logits = reference(Path(args.model),ids)
+    logits = reference(Path(args.model),ids,vision)
     top = logits.topk(64).indices.tolist()
     overlap = len(set(top).intersection(picks))
     print("reference top5", top[:5], "TP4", picks[:5], "top64 overlap", overlap,
           "max error on TP4 top64", (logits[picks]-torch.tensor(scores)).abs().max().item(),
           "input", ids, "next token", repr(tok.decode([picks[0]])), flush=True)
     assert torch.isfinite(logits).all() and top[0] == picks[0] and overlap >= 48
-    if args.oracle:
+    if args.oracle and not args.media_forward:
         Path(args.oracle).write_text(json.dumps(dict(ids=ids,top=top[0]))+"\n", encoding="utf8")
 
 
@@ -197,8 +305,9 @@ if __name__ == "__main__":
         p.add_argument("--"+opt, required=True)
     p.add_argument("--oracle")
     p.add_argument("--cpu-forward",action="store_true")
+    p.add_argument("--media-forward",action="store_true")
     args = p.parse_args()
     contracts(args)
-    if args.cpu_forward:
+    if args.cpu_forward or args.media_forward:
         cpu_check(args)
     assert not torch.cuda.is_initialized()

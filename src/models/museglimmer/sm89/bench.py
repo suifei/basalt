@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from model import Muse
+from pages import WINDOW, MAX_CONTEXT
 from weights import TP, BLOCK
 
 
@@ -71,7 +72,9 @@ def generate(model, step, ids, seed, limit, chunk):
     n = len(ids)
     for off in range(0,n,chunk):
         pos.fill_(off)
-        candidates = model.forward(tokens[off:off+chunk], pos, int(off+chunk >= n))
+        end = min(n,off+chunk)
+        keep = max(0,end-max(off,n-WINDOW))
+        candidates = model.forward(tokens[off:end], pos, int(end == n), limit=end, keep=keep)
     first = model.sample(candidates).item()
     ready = time.perf_counter()
     generated = [first]
@@ -174,8 +177,8 @@ def main():
     p.add_argument("--eager",action="store_true")
     p.add_argument("--run-gpu",action="store_true")
     args = p.parse_args()
-    if not (128 <= args.context <= 65536 and 1 <= args.chunk <= 8192 and 2 <= args.tokens <= args.context):
-        p.error("invalid short-context benchmark bounds")
+    if not (128 <= args.context <= MAX_CONTEXT and 1 <= args.chunk <= 8192 and 2 <= args.tokens <= args.context):
+        p.error("invalid benchmark bounds")
     jobs = requests(args)
     oracle = json.loads(Path(args.oracle).read_text(encoding="utf8"))
     if not (1 <= len(oracle["ids"]) <= 24 and all(0 <= t < 202048 for t in oracle["ids"])):

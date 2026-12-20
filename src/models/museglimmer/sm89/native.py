@@ -26,7 +26,7 @@ class Kernels:
     def __init__(self, library):
         lib = self.lib = ct.CDLL(str(Path(library).resolve()))
         for name, nptr, nint in (("qkv",5,1), ("gate",3,1), ("residual",5,1),
-                                 ("cap",2,2), ("select",7,2)):
+                                 ("cap",2,2), ("select",7,2), ("shortlist",7,2)):
             fn = getattr(lib, "sm89_" + name)
             fn.argtypes = [ct.c_void_p]*nptr + [ct.c_int]*nint + [ct.c_void_p]
             fn.restype = ct.c_int
@@ -83,3 +83,18 @@ class Kernels:
         ids = anchor.new_zeros(n)
         self._call(self.lib.sm89_select, (logits, hidden, m.pred, m.succ, anchor, ids, scratch), n, V)
         return ids
+
+    def shortlist(self, scores, ids, hidden, m, anchor):
+        b = anchor.numel()
+        n = len(scores) // b
+        assert scores.shape == ids.shape == (b*n,16) and hidden.shape == (b*n,256)
+        assert scores.dtype == hidden.dtype == torch.float32 and ids.dtype == anchor.dtype == torch.int32
+        assert m.pred.shape == m.succ.shape == (V,256) and m.pred.dtype == m.succ.dtype == BF
+        assert all(t.is_contiguous() for t in (hidden, m.pred, m.succ, anchor))
+        rows = scores.new_empty((b*n,34))
+        rows.view(torch.int32)[:,2::2].copy_(ids)
+        rows[:,3::2].copy_(scores)
+        scratch = scores.new_empty(max(n*b, self.lib.sm89_scratch(n, 16)))
+        out = anchor.new_empty((b,n))
+        self._call(self.lib.sm89_shortlist, (rows, hidden, m.pred, m.succ, anchor, out, scratch), n, b)
+        return out
