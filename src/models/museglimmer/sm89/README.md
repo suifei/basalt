@@ -1,8 +1,8 @@
 # Muse Glimmer 1.5 BF16 on four SM89 GPUs
 
 Experimental, single-request text benchmark for the 30B checkpoint. This target builds separately from
-the Blackwell binaries. It does not register a model with the HTTP server. No performance claim has
-been validated on the GPU yet.
+the Blackwell binaries. It does not register a model with the HTTP server. The Linux SM89 target was
+checked on four L20 cards. The benchmark is an offline measurement.
 
 The backend reads BF16 safetensors directly. A four-way column split combines Q, gate, K and V in
 one projection. Each rank holds eight queries and one KV head, with ranks 0/1 and 2/3 sharing logical
@@ -59,6 +59,8 @@ Only append `--run-gpu` on four idle SM89 cards. The benchmark requires at least
 card for the short profile. It first checks the native kernels, next-token prediction, incremental KV
 and greedy verification. Omit `--draft` to measure the target alone. Use `--eager` for diagnosis
 without CUDA graph capture. The benchmark does not stop, restart or route traffic to any service.
+The installed FA2 build needs a separate KV scatter followed by a read-only attention call. A
+shorter verified prefix masks stale speculative rows. Release captured graphs before tearing down NCCL.
 
 Report all samples. Each prefill starts with an empty logical cache and is timed from the first
 forward through the host receiving the first token. Generation excludes the first token and
@@ -67,3 +69,14 @@ measurement, distinct from a server's internal counters. Throughput uses total t
 by total elapsed time for each phase. The acceptance gate requires at least six non-greedy
 requests of at least 2,800 input and 384 generated tokens each, aggregate input at least
 5,000 tok/s and each individual output rate at least 180 tok/s. Stops at EOS remain in the report.
+
+## Hardware run, 2026-12-21
+
+Four L20 cards, BF16 weights with a merged Heretic v2 adapter, BF16 KV, DFlash 2, CUDA graph,
+8,192 allocated positions, default xhigh sampled decoding. Two independent batches comprised 6
+and 12 distinct input and seed pairs. Across 53,258 input and 6,912 output tokens, elapsed-time
+weighted input was 3,500.43 tok/s and output was 131.62 tok/s. The 18 individual decode rates
+ranged from 99.06 to 204.78 tok/s. Only one case reached 180 tok/s. The run missed both goals.
+The first six-prompt attempt that required termination at process-group teardown is excluded.
+The rerun and the subsequent 12-prompt run both exited cleanly. These timings include sampling
+and verification and exclude HTTP serialization and transport.

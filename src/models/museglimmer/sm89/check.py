@@ -41,9 +41,9 @@ class Reference:
 
     @staticmethod
     def fa(q, kc, vc, k, v, pos, *args):
-        p, n = int(pos[0]), q.shape[1]
-        kc[:,p:p+n].copy_(k)
-        vc[:,p:p+n].copy_(v)
+        assert k is None and v is None
+        n = q.shape[1]
+        p = int(pos[0]) - n
         query = torch.arange(p, p+n)[:,None]
         keys = torch.arange(p+n)[None,:]
         mask = torch.ones((n,p+n), dtype=torch.bool)
@@ -52,7 +52,7 @@ class Reference:
         if args[9] >= 0:
             mask &= keys >= query - args[9]
         def heads(t):
-            return t[:,:p+n].transpose(1,2).float().repeat_interleave(q.shape[2]//k.shape[2],1)
+            return t[:,:p+n].transpose(1,2).float().repeat_interleave(q.shape[2]//kc.shape[2],1)
         y = F.scaled_dot_product_attention(q.transpose(1,2).float(), heads(kc), heads(vc), attn_mask=mask)
         return (y.transpose(1,2).to(BF).contiguous(),)
 
@@ -81,6 +81,23 @@ def contracts(args):
     torch.testing.assert_close(z,ref)
     scores = torch.tensor([[1.,-50.]]).repeat(128,1)
     assert (choose(scores, torch.tensor([[5,7]]).repeat(128,1), False) == 5).all()
+    # Some FA2 builds reject append. After a rejection the discarded part must
+    # be invisible even if high-valued rows remain in the physical storage.
+    m = Muse.__new__(Muse)
+    m.fa = Reference.fa
+    cache = torch.full((2,1,12,1,128), 999., dtype=BF)
+    cache[:, :, :2].zero_()
+    for n, causal in ((5, True), (2, False), (1, True)):
+        loc = torch.arange(2,2+n)
+        q = torch.zeros(1,n,8,128,dtype=BF)
+        k = torch.zeros(1,n,1,128,dtype=BF)
+        v = torch.full_like(k, 3.)
+        end = torch.tensor([2+n],dtype=torch.int32)
+        result = m.attend(q,k,v,cache,loc,end,True,causal)
+        scores = torch.arange(1,n+1) if causal else torch.full((n,),n)
+        expected = (3.*scores/(scores+2)).to(BF)
+        torch.testing.assert_close(result, expected[:,None].expand_as(result))
+    assert cache[1,0,7,0,0] == 999.
     # A fast mean must never hide one slow decode or an early EOS.
     from bench import summary
     good = dict(prompt=3000, generated=384, prefill_seconds=.59, decode_seconds=2.)

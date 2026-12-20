@@ -111,6 +111,7 @@ def worker(rank, args, jobs, oracle, init):
     if torch.cuda.mem_get_info()[0] < 32 * (1<<30):
         raise RuntimeError("insufficient free memory for the isolated benchmark")
     dist.init_process_group("nccl",init_method=init,rank=rank,world_size=TP,device_id=torch.device("cuda",rank))
+    step = None
     try:
         with torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode():
             from parity import check_gpu
@@ -151,7 +152,14 @@ def worker(rank, args, jobs, oracle, init):
                                       sampling="greedy" if args.greedy else "xhigh-default",
                                       **stats)),flush=True)
     finally:
+        # Graphs retain captured NCCL communicators. Drop them on every rank
+        # before teardown, or ncclCommFinalize may wait for a live graph.
+        if step is not None and step.graph is not None:
+            torch.cuda.synchronize()
+            step.graph.reset()
+            del step
         dist.destroy_process_group()
+        print("rank", rank, "released", flush=True)
 
 
 def main():

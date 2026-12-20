@@ -99,10 +99,12 @@ class Muse:
         loc = self.range[:n] + pos
         return loc, self.rope.index_select(0, loc)
 
-    def attend(self, q, k, v, cache, pos, window, causal):
-        # FA2 cache append, bottom-right causal alignment. Old speculative tails
-        # are invisible beyond pos, then overwritten by the following window.
-        out = self.fa(q, cache[0], cache[1], k, v, pos, None, None, None,
+    def attend(self, q, k, v, cache, loc, end, window, causal):
+        # The wheel can read a KV cache but may be compiled without append.
+        # Scatter only the current window and hide stale rejected rows past end.
+        cache[0].index_copy_(1, loc, k)
+        cache[1].index_copy_(1, loc, v)
+        out = self.fa(q, cache[0], cache[1], None, None, end, None, None, None,
                       None, None, None, None, 1/math.sqrt(D), causal,
                       2047 if window else -1, 0 if causal else -1, 0., False, 0)[0]
         return out.reshape(q.shape[1], -1)
@@ -118,6 +120,7 @@ class Muse:
     def forward(self, tokens, pos, head):
         m, op = self.m, self.native
         loc, cs = self.positions(pos, len(tokens))
+        end = pos + len(tokens)
         x = F.rms_norm(F.embedding(tokens, m.emb).float(), (H,), eps=1e-5)
         act = norm(x, m.layers[0].pre)
         taps = []
@@ -125,7 +128,7 @@ class Muse:
             local = i % 4 != 3
             fused = F.linear(act, w.qkv)
             q,k,v = op.qkv(fused, cs if local else None)
-            att = self.attend(q, k, v, self.kv[i], pos, local, True)
+            att = self.attend(q, k, v, self.kv[i], loc, end, local, True)
             update = reduce_sum(F.linear(op.gate(fused, att), w.o))
             act = op.residual(x, update, w.post, w.mid)
             update = reduce_sum(F.linear(op.gate(F.linear(act, w.gu)), w.down))
@@ -150,13 +153,14 @@ class Muse:
         d = self.d
         tokens = torch.cat((anchor, self.mask))
         x = F.embedding(tokens, self.m.emb)
-        _, cs = self.positions(pos, BLOCK)
+        loc, cs = self.positions(pos, BLOCK)
+        end = pos + BLOCK
         for i, w in enumerate(d.layers):
             a, post = preconv(norm(x, w.pre), w.attention_conv)
             q,k,v = F.linear(a, w.qkv).view(BLOCK,12,D).split((8,2,2), 1)
             q = rotate(norm(q, w.qn), cs)
             k = rotate(norm(k, w.kn), cs)
-            att = self.attend(q[None], k[None], v.contiguous()[None], self.dk[i], pos, True, False)
+            att = self.attend(q[None], k[None], v.contiguous()[None], self.dk[i], loc, end, True, False)
             y = reduce_sum(F.linear(att, w.o))
             x = x + grouped(y, post, w.attention_conv[1][1])
             b, post = preconv(norm(x, w.post), w.mlp_conv)
