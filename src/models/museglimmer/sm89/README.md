@@ -278,6 +278,34 @@ each. A same-length-or-longer tail revision reused 279,434 of 279,468 tokens.
 Its first nonempty stream event took 0.454 s versus 66.754 s with a new salt.
 The two greedy runs returned identical decoded text over 96 generated tokens.
 
+## Adaptive branches on long inputs
+
+Add `--adaptive-tree` to `--long-decode --calibrate-draft --tune-kv` on
+the combined configuration for this opt-in experiment. Rebuild the library
+with the matching `sm89_merge_paths` binding. The fixed tree flag and this
+experiment are mutually exclusive. The default path stays unchanged.
+
+The scheduler separately calibrates the first three proposal positions. The
+third temperature also applies to the remaining suffix. At width eight, it
+ranks alternatives by proposal probability times a depth discount of 0.73
+per edge. Eight siblings may share parents. All ranks use the same parent
+indices for positions, attention and KV repair. The scheduler credits the
+observed rescue rate when comparing expected tokens per second across widths.
+For this mode the temperature histogram describes the first position only.
+
+On four L20s the same six uncached long fixtures and seeds used above produced
+4,215.83 input and 106.36 output tok/s, ranging from 93.28 to 166.29. Three
+passed 100 tok/s. The prior single-path configuration measured 4,215.51 and
+115.84. The three previously slow cases improved together from 89.02 to 96.87
+output tok/s. The other three fell from 165.79 to 117.91. Splitting by prior
+speed is retrospective and does not supply a routing rule for future traffic.
+
+Only 47 of 2,473 windows selected the tree. Of 376 extra candidates, 12 were
+used. Across all widths 6,755 of 28,243 proposals were accepted. The first
+position fell from 77.52% to 74.57%. Sampling paths can diverge. These two
+runs do not isolate the effects of calibration, window choice and branch
+selection. Retain the prior configuration for serving.
+
 ## Production request metrics
 
 Set `BASALT_PERF_LOG` to a private, local, writable JSONL file on Linux. Leave it unset
