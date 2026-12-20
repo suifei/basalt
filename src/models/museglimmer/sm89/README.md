@@ -15,13 +15,13 @@ The code uses Basalt's Muse residual plus norm and logits softcap kernels, the D
 and its multi-slot walk. SM89 kernels fuse query/key normalization with rotation and fuse the projection
 gates. PyTorch drives BF16 GEMMs and collectives. Attention uses only the external FlashAttention 2
 CUDA operator from the installed vLLM wheel. No vLLM model worker or service is started.
-The BF16 assistant processes a 16-token masked block. The server verifies a prefix of 7 or 15 guesses
+The BF16 assistant processes a 16-token masked block. By default the server verifies a prefix of 7 or 15 guesses
 per anchor. It draws from the selector distribution, accepts with min(1,p/q) and on rejection
 samples from normalized positive (p-q). A full match adds one target draw. The standalone benchmark
 keeps the earlier independent-match verifier. Seeds and token counters are local to each request.
 Draft shards exchange 16 (score, id) pairs per prediction. Exact ties at the shortlist boundary
 can change the draft. The final tokens always come from the verified target. During prefill only
-the last 2,048 target states need the assistant projections. Tree verification is unsupported.
+the last 2,048 target states need the assistant projections. The long-context experiment below adds an optional tree.
 
 ## Build and check
 
@@ -228,8 +228,54 @@ Numerical agreement on these probes does not establish model-level parity.
 Run `check_long_decode.py` for CPU checks. The optional scalar diagnostics count
 positions reached and accepted, windows per temperature band and per-width cost
 and output counts before stop truncation. They describe single-stream verification
-only. Use the overall scheduler timings for actual throughput. Hardware speed
-and quality comparisons are pending.
+only. Use the overall scheduler timings for actual throughput.
+
+The long-context candidate adds `--long-decode --calibrate-draft --tune-kv`
+to the combined flags. With `--long-decode`, a completed text slot with a
+matching salt can grow its global page allocation. The scheduler replays the
+last matching row for new logits. It allows a changed suffix only within the
+sliding ring's remaining history, including earlier writes and the speculative
+tail. The new prompt must reach the prior prompt length. Only idle entries can
+be evicted. Multi-turn hit rates depend on the actual shared tokens and the
+generation length. Long generations and media can still preclude reuse.
+
+For a separate single-stream experiment, add `--verify-width 8 --draft-tree`.
+This fixes the width. The primary path has seven guesses plus an anchor. Each
+of the first four edges gets one alternative. An alternate matching a sampled
+rejection correction allows one more target draw. The four ranks repair the
+selected KV row before the next window. Startup checks each leaf against an
+independent causal replay. The request log counts all eleven guesses per window
+and includes rescued tokens in the accepted total. `branch_candidates` and
+`branch_hits` isolate the four extra branches. The per-position and per-width
+policy counters describe only the primary path.
+
+## Four-L20 long inputs, 2026-12-21
+
+One paired sequential run with six synthetic xhigh fixtures (277,346 or
+283,318 input tokens) used the combined configuration, temperature 1, top-p
+0.95, top-k 64, seeds 3500–3505 and 1,536 generated tokens per case. Each
+request used a new cache salt. The baseline used the original path in the
+same experimental binary. Both configurations were single-stream.
+
+| Configuration | Input tok/s | Output tok/s | Output range | Over 100 | Accepted / verified | ms/window |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Combined | 4214.76 | 100.84 | 71.14–163.27 | 3/6 | 7092/23170 | 42.80 |
+| Long decode, calibration, tuned KV | 4215.51 | 115.84 | 86.14–175.20 | 3/6 | 6915/22903 | 34.37 |
+
+The fourth case fell from 145.33 to 89.45 tok/s. Sampling can diverge even
+with identical seeds. These results do not establish production throughput,
+distributional equivalence or a stable lower bound. Paired quality testing
+and an ABBA comparison remain open.
+
+The fixed-width branch experiment ran only the first case. It measured
+4235.90 input and 96.52 output tok/s, with 97 hits in 1,740 extra candidates.
+The adaptive single path reached 86.14 on that case. Changing width and adding
+branches together leaves their individual contributions unresolved.
+
+In a separate cache trace, two growing turns reused 99.62% of the input
+each. A same-length-or-longer tail revision reused 279,434 of 279,468 tokens.
+Its first nonempty stream event took 0.454 s versus 66.754 s with a new salt.
+The two greedy runs returned identical decoded text over 96 generated tokens.
 
 ## Production request metrics
 

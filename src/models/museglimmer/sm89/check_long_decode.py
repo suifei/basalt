@@ -11,7 +11,7 @@ import torch
 
 from check import Reference
 from decode_policy import FACTORS, SCALE, WIDTHS, Policy
-from model import Muse, verify_draw
+from model import Muse, branch_result, branch_tokens, commit_branch, verify_draw
 from pages import Address, PAGE, pages
 from scheduler import Job, Scheduler
 from worker import Runner
@@ -197,6 +197,42 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(len(log), 2)
             self.assertEqual(log[-1]["pos1_reached"], a.policy.calls)
             self.assertFalse(any(type(v) is str for row in log for k, v in row.items() if k != "status"))
+
+
+class BranchTests(unittest.TestCase):
+    def test_alternate_excludes_primary(self):
+        ids = torch.tensor([[[3, 5, 2]] * 7])
+        scores = torch.tensor([[[0.7, 0.2, 0.1]] * 7])
+        leaves = branch_tokens((torch.tensor([[3, 5, 2, 3, 3, 3, 3]]), ids, scores, None))
+        self.assertEqual(leaves.tolist(), [5, 3, 3, 5])
+
+    def test_correction_bonus_and_page_repair(self):
+        leaves = torch.arange(11, 15, dtype=torch.int32)
+        alt = torch.arange(30, 34, dtype=torch.int32)[:, None]
+        for depth in range(1, 9):
+            for match in (False, True):
+                row = torch.tensor([[depth, 11, 12, 13, 14, 15, 16, 17, 18]], dtype=torch.int32)
+                original = row.clone()
+                hit = branch_result(
+                    row, leaves if match else leaves + 40, alt, torch.ones(4, 1), torch.zeros(1, 8, 2)
+                )
+                expected = int(match and depth <= 4)
+                self.assertEqual(hit.item(), expected)
+                if expected:
+                    original[0, 0] += 1
+                    original[0, depth + 1] = 29 + depth
+                torch.testing.assert_close(row, original)
+                cells = torch.arange(2 * 2 * 4 * 4).reshape(2, 2, 4, 4, 1, 1)
+                full = torch.arange(15, 3, -1)
+                local = torch.arange(12).roll(5)
+                kv = SimpleNamespace(**{k: cells.clone() for k in ("full", "local", "draft")})
+                commit_branch(kv, full, local, row, hit)
+                for name, storage in vars(kv).items():
+                    indices = full if name == "full" else local
+                    ref = cells.clone().flatten(2, 3)
+                    if expected:
+                        ref[:, :, indices[depth]] = ref[:, :, indices[7 + depth]]
+                    torch.testing.assert_close(storage, ref.view_as(cells))
 
 
 class PrefixTests(unittest.TestCase):

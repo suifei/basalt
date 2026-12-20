@@ -39,6 +39,7 @@ def main():
     p.add_argument("--verify-width", type=int, default=0, choices=(0, 4, 8, 12, 16))
     p.add_argument("--calibrate-draft", action="store_true")
     p.add_argument("--tune-kv", action="store_true")
+    p.add_argument("--draft-tree", action="store_true")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--run-gpu", action="store_true")
     args = p.parse_args()
@@ -52,6 +53,8 @@ def main():
         p.error("candidate widths and calibration require --long-decode")
     if args.long_decode and (not args.adaptive or args.speculative != "rejection"):
         p.error("dynamic decoding requires adaptive rejection sampling")
+    if args.draft_tree and (not args.long_decode or args.verify_width != 8):
+        p.error("the branch experiment requires single-stream width 8")
     args.greedy = False
     check_config(Path(args.model), False)
     check_config(Path(args.draft), True)
@@ -78,6 +81,7 @@ def main():
                 verify_width=args.verify_width,
                 calibrate_draft=args.calibrate_draft,
                 tune_kv=args.tune_kv,
+                draft_tree=args.draft_tree,
                 context=args.context,
                 kv_bytes_per_rank=cache.nbytes(),
                 gpu_requested=args.run_gpu,

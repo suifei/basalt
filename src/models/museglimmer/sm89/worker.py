@@ -259,6 +259,8 @@ def worker(rank, args, init, pipe):
                     for field in ("qkv", "o", "gu", "down"):
                         model.linear.tune([getattr(w, field) for w in model.m.layers[:6]], rows)
             validate(model, args.oracle)
+            if model.tree:
+                check_tree(model)
             runner.select_prefill()
             if runner.tune_kv:
                 tune_history(model, runner.limits(), WIDTHS if runner.long_decode else (8, BLOCK))
@@ -275,6 +277,38 @@ def worker(rank, args, init, pipe):
             runner.close()
         pipe.close()
         dist.destroy_process_group()
+
+
+def check_tree(m):
+    """Compare each leaf against a separate causal replay with its own suffix."""
+    from pages import Address, PAGE
+
+    device = m.device
+    gen = torch.Generator(device=device).manual_seed(511)
+
+    def normal(*dims):
+        return torch.randn(*dims, dtype=BF, device=device, generator=gen)
+
+    q = normal(1, 12, 8, 128) * 3.87
+    k, v = normal(1, 12, 1, 128), normal(1, 12, 1, 128)
+    table = torch.randperm(18, device=device, dtype=torch.int32, generator=gen)[None]
+    base = normal(2, 18, PAGE, 1, 128)
+    for offset in (1, 255, 3069):
+        loc = torch.arange(offset, offset + 12, device=device)
+        rows = table[0].index_select(0, loc // PAGE).long() * PAGE + loc % PAGE
+
+        def addr(n):
+            return Address(rows[:n], torch.tensor([offset + n], device=device, dtype=torch.int32), table)
+
+        for local, plan in ((True, 0), (False, 0), (False, 64), (False, 128)):
+            got = m.attend(q, k, v, base.clone(), addr(12), local, True, plan, True).float()
+            ref = m.attend(q[:, :8], k[:, :8], v[:, :8], base.clone(), addr(8), local, True)
+            torch.testing.assert_close(got[:8], ref.float(), rtol=0.025, atol=0.006)
+            for i in range(4):
+                seq = [*range(i + 1), 8 + i]
+                ref = m.attend(q[:, seq], k[:, seq], v[:, seq], base.clone(), addr(i + 2), local, True)
+                torch.testing.assert_close(got[8 + i], ref[-1].float(), rtol=0.025, atol=0.006)
+    print("tree: paged, local, folded and four leaf replays passed", m.rank, flush=True)
 
 
 def validate(model, oracle):

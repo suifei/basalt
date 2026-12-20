@@ -45,6 +45,8 @@ class Job:
     batch_sum: int = 0
     policy: Policy | None = None
     ring_end: int = 0
+    branches: int = 0
+    rescued: int = 0
 
     def timings(self, now):
         return dict(
@@ -86,6 +88,7 @@ class Scheduler:
         self.chunk = args.chunk
         self.context = args.context
         self.adaptive = getattr(args, "adaptive", False)
+        self.tree = getattr(args, "draft_tree", False)
         self.dynamic = getattr(args, "long_decode", False)
         self.fixed = getattr(args, "verify_width", 0)
         self.calibrate = getattr(args, "calibrate_draft", False)
@@ -290,16 +293,22 @@ class Scheduler:
             elapsed = time.monotonic() - start
             for job, result in zip(batch, results, strict=True):
                 count = result[0]
-                extra = len(FACTORS) if policy and self.calibrate else 0
+                branch = int(single and self.tree)
+                extra = (len(FACTORS) if policy and self.calibrate else 0) + branch
                 if (policy and len(result) != 1 + width + extra) or not 1 <= count < len(result) - extra:
                     raise RuntimeError("invalid verification count")
                 if policy:
-                    policy.observe(width, count, elapsed, result[width + 1 :])
+                    hit = result[width + 1] if branch else 0
+                    if hit not in (0, 1) or hit >= count:
+                        raise RuntimeError("invalid branch count")
+                    job.branches += branch * 4
+                    job.rescued += hit
+                    policy.observe(width, count - hit, elapsed, result[width + 1 + branch :])
                     result = result[: width + 1]
                 job.windows += 1
                 job.batch_sum += len(batch)
                 job.short_windows += int(width < BLOCK)
-                job.verified += len(result) - 2
+                job.verified += len(result) - 2 + 4 * branch
                 job.accepted += count - 1
                 job.recent.append(count - 1)
                 self.emit(job, result[1 : 1 + count])
