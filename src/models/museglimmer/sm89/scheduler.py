@@ -44,6 +44,7 @@ class Job:
     concurrency_peak: int = 0
     batch_sum: int = 0
     policy: Policy | None = None
+    ring_end: int = 0
 
     def timings(self, now):
         return dict(
@@ -113,19 +114,53 @@ class Scheduler:
 
     def reserve(self, job):
         need = len(job.ids) + job.limit
-        # A completed text slot can serve the *entire* previous prompt prefix.
-        # Replay its final token for fresh logits. Never share a live slot.
         if job.media is None:
-            for slot, (salt, prefix) in reversed(self.cached.items()):
-                if (
-                    salt == job.salt
-                    and len(prefix) <= len(job.ids)
-                    and job.ids[: len(prefix)] == prefix
-                    and pages(need + BLOCK) <= len(self.pool.used[slot])
-                ):
-                    job.offset = job.reused = len(prefix) - 1
-                    del self.cached[slot]
-                    return slot
+            count = pages(need + BLOCK)
+            slot, reuse = None, 0
+            for prev, (salt, prefix, ring_end) in reversed(self.cached.items()):
+                if salt != job.salt or len(prefix) > len(job.ids) or len(prefix) - 1 <= reuse:
+                    continue
+                if count > len(self.pool.used[prev]) and not self.dynamic:
+                    continue
+                # Draft prefill materializes only the final window. The new prompt
+                # must reach at least as far. Never rewind the local ring past
+                # the suffix still present after generation and rejected rows.
+                slack = self.chunk - (ring_end - len(prefix)) - BLOCK if self.dynamic else 0
+                shared = max(0, len(prefix) - slack)
+                if job.ids[:shared] != prefix[:shared]:
+                    continue
+                while shared < len(prefix) and job.ids[shared] == prefix[shared]:
+                    shared += 1
+                # Replay one shared row for fresh logits and a complete ring.
+                if shared - 1 > reuse:
+                    slot, reuse = prev, shared - 1
+                    if not self.dynamic:
+                        break
+            if slot is not None:
+                frames = self.pool.used[slot]
+                if count > len(frames):
+                    # The active slots are immutable. Reclaim only other idle
+                    # entries, and only when the entire extension will fit.
+                    required = count - len(frames)
+                    victims = []
+                    available = len(self.pool.free)
+                    for other in self.cached:
+                        if available >= required:
+                            break
+                        if other != slot:
+                            available += len(self.pool.used[other])
+                            victims.append(other)
+                    if available < required:
+                        return None
+                    for other in victims:
+                        del self.cached[other]
+                        self.pool.release(other)
+                    frames.extend(self.pool.free.popleft() for _ in range(required))
+                    self.dispatch(("bind", slot, frames))
+                job.ring_end = self.cached[slot][2]
+                job.offset = job.reused = reuse
+                del self.cached[slot]
+                return slot
         while (entry := self.pool.acquire(need)) is None:
             if not self.cached:
                 return None
@@ -166,7 +201,8 @@ class Scheduler:
         if reason == "cancel" and job.media is not None and isinstance(job.media[1], tuple):
             self.dispatch(("forget", job.slot))
         if reason != "cancel" and job.media is None and job.generated + BLOCK <= self.chunk:
-            self.cached[job.slot] = (job.salt, job.ids)
+            high = max(job.ring_end, len(job.ids) + job.generated)
+            self.cached[job.slot] = (job.salt, job.ids, high)
         else:
             self.pool.release(job.slot)
         now = time.monotonic()

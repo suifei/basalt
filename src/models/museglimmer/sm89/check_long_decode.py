@@ -199,6 +199,73 @@ class ControlTests(unittest.TestCase):
             self.assertFalse(any(type(v) is str for row in log for k, v in row.items() if k != "status"))
 
 
+class PrefixTests(unittest.TestCase):
+    def setUp(self):
+        args = SimpleNamespace(
+            context=16384, budget=32768, slots=4, chunk=4096, long_decode=True, adaptive=True
+        )
+        self.events = []
+        self.s = Scheduler(args, lambda cmd: self.events.append((cmd[0], cmd[1], list(cmd[2]))))
+        self.seq = list(range(8000))
+
+    def prefix(self, seq, generated=100, salt="A", limit=256):
+        job = Job(seq, limit, (), salt=salt)
+        job.slot = self.s.reserve(job)
+        self.s.active[job.slot] = job
+        job.generated = generated
+        self.s.finish(job, "stop")
+        return job
+
+    def test_grow_preserves_pages_and_logits_replay(self):
+        one = self.prefix(self.seq)
+        original = list(self.s.pool.used[one.slot])
+        two = self.prefix(self.seq + list(range(650)))
+        self.assertEqual((one.slot, two.reused), (two.slot, len(self.seq) - 1))
+        self.assertEqual(len(self.events), 2)
+        self.assertEqual(self.events[-1][2][: len(original)], original)
+        self.assertGreater(len(self.events[-1][2]), len(original))
+        self.assertEqual(len(set(self.events[-1][2]) | set(self.s.pool.free)), 128)
+        self.assertEqual(self.prefix(two.ids, salt="B").reused, 0)
+
+    def test_bounded_edit_and_high_water(self):
+        self.prefix(self.seq, generated=3750, limit=4000)
+        edited = self.seq[:-50] + [0] * 50
+        self.assertEqual(self.prefix(edited, generated=1).reused, 7949)
+        too_far = edited[:-600] + [0] * 600
+        self.assertEqual(self.prefix(too_far).reused, 0)
+        self.assertEqual(self.prefix(too_far[:-10]).reused, 0)
+        media = Job(too_far, 200, (), media=object(), salt="A")
+        self.s.reserve(media)
+        self.assertEqual(media.reused, 0)
+
+    def test_cannot_evict_a_live_slot(self):
+        one = self.prefix(self.seq)
+        held = self.s.pool.acquire(22500)
+        remaining = len(self.s.pool.free)
+        first = list(self.s.pool.used[one.slot])
+        nxt = Job(self.seq + [9] * 4000, 500, (), salt="A")
+        self.assertIsNone(self.s.reserve(nxt))
+        self.assertEqual(len(self.s.pool.free), remaining)
+        self.assertEqual(self.s.pool.used[one.slot], first)
+        self.assertIn(held[0], self.s.pool.used)
+        self.s.pool.release(held[0])
+        self.assertEqual(self.s.reserve(nxt), one.slot)
+        self.assertEqual(nxt.reused, len(self.seq) - 1)
+
+    def test_reclaim_completed_only(self):
+        self.prefix(self.seq)
+        for salt in ("B", "C"):
+            self.prefix(self.seq, salt=salt)
+        x = self.prefix(self.seq + [7] * 5900, limit=1500)
+        self.assertEqual(x.reused, len(self.seq) - 1)
+        y = self.prefix(self.seq + [7] * 5900 + [9] * 100, limit=2200)
+        self.assertEqual(y.reused, len(x.ids) - 1)
+        self.assertEqual(y.slot, x.slot)
+        self.assertEqual(y.slot, self.events[-1][1])
+        self.assertEqual(len(self.s.cached), 2)
+        self.assertEqual(len(self.s.pool.free) + sum(map(len, self.s.pool.used.values())), 128)
+
+
 class AttentionTests(unittest.TestCase):
     def test_fragmented_history_and_causal_suffix(self):
         def fa(q, kc, vc, k, v, pos, *args):
