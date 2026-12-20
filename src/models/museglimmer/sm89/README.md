@@ -203,3 +203,29 @@ red MP4 request took 0.606 s after warmup, down from 9.855 s and 9.825 s with CP
 Both returned the requested color. A tool call round trip returned the injected result.
 A separate deterministic retrieval request with 130,816 input tokens recovered two markers
 in order. Its 4,989.92 prompt and 221.33 generated tokens/s are specific to that task.
+
+## Production request metrics
+
+Set `BASALT_PERF_LOG` to a private, local, writable JSONL file on Linux. Leave it unset
+to disable logging. Each server should own its own file. The scheduler writes one record
+at the end of each inference job. It keeps five rotated backups of 16 MiB each plus the
+active file, with mode 0600. Only numeric counters, durations, a completion timestamp,
+a process ID and fixed status labels are allowed. No text, client identifiers, token
+IDs, tool payloads, request headers or credentials are included.
+
+Use `stop` and `length` for completed generation statistics. Count `cancel`, `full` and
+`error` separately. An early client-side stop can also cancel outstanding engine work.
+Rejected authentication, invalid HTTP payloads, tokenization and health requests never
+become inference jobs.
+
+- `prompt_n` excludes reused tokens. `prompt_ms` measures admission through the first
+  generated token, including any on-device vision work. `queue_ms` covers scheduler
+  wait through slot assignment, including binding. It excludes HTTP and tokenization.
+- Aggregate prompt speed as 1,000 times total prompt_n divided by total prompt_ms.
+  For decode, use total predicted_n minus one per eligible request divided by total
+  predicted_ms in seconds. These rates reflect time per request, including overlap.
+- `draft_acceptance` is the fraction of verified draft candidates accepted. Sum
+  draft_accepted and draft_verified separately before dividing across requests.
+  Missing measurements use JSON null. See tokens_per_window for actual yield.
+- `concurrency_start` and `concurrency_peak` count active slots including the job.
+  `decode_batch_mean` averages the batch size across that job's verification windows.

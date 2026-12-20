@@ -1,5 +1,6 @@
 """One TP group, one scheduler, a bounded FIFO and a request-local reply queue."""
 
+import os
 import queue
 import secrets
 import threading
@@ -9,6 +10,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from perf_log import PerformanceLog
 from pages import Pool, WINDOW, pages
 from weights import BLOCK
 
@@ -37,6 +39,27 @@ class Job:
     short_windows: int = 0
     media_ms: float = 0.0
     recent: deque = field(default_factory=lambda: deque(maxlen=8))
+    concurrency_start: int = 0
+    concurrency_peak: int = 0
+    batch_sum: int = 0
+
+    def timings(self, now):
+        return dict(
+            prompt_n=len(self.ids) - self.reused,
+            verification_windows=self.windows,
+            short_windows=self.short_windows,
+            draft_accepted=self.accepted,
+            draft_verified=self.verified,
+            draft_acceptance=self.accepted / max(1, self.verified),
+            tokens_per_window=(self.generated - 1) / max(1, self.windows),
+            vision_ms=self.media_ms,
+            predicted_n=self.generated,
+            queue_ms=1000 * (self.start - self.created),
+            prompt_ms=1000 * (self.first - self.start),
+            predicted_ms=1000 * (now - self.first),
+            prompt_per_second=(len(self.ids) - self.reused) / max(self.first - self.start, 1e-9),
+            predicted_per_second=(self.generated - 1) / max(now - self.first, 1e-9),
+        )
 
     def verification_width(self):
         # Avoid verifying a long tail of low-yield guesses. Probe periodically.
@@ -53,6 +76,8 @@ class Job:
 
 class Scheduler:
     def __init__(self, args, dispatch):
+        path = os.environ.get("BASALT_PERF_LOG")
+        self.metrics = PerformanceLog(path) if path else None
         self.pool = Pool(args.slots, args.budget)
         self.dispatch = dispatch
         self.chunk = args.chunk
@@ -69,10 +94,17 @@ class Scheduler:
         if not job.ids or job.limit < 1 or len(job.ids) + job.limit > self.context:
             raise ValueError("request exceeds context")
         if self.closed.is_set():
+            if self.metrics:
+                self.metrics.record(job, "error", time.monotonic())
             raise RuntimeError("worker unavailable")
         if job.seed is None:
             job.seed = secrets.randbits(63)
-        self.pending.put_nowait(job)
+        try:
+            self.pending.put_nowait(job)
+        except queue.Full:
+            if self.metrics:
+                self.metrics.record(job, "full", time.monotonic())
+            raise
 
     def reserve(self, job):
         need = len(job.ids) + job.limit
@@ -108,6 +140,8 @@ class Scheduler:
                     return
             job = self.waiting
             if job.cancelled.is_set():
+                if self.metrics:
+                    self.metrics.record(job, "cancel", time.monotonic())
                 self.waiting = None
                 continue
             slot = self.reserve(job)
@@ -115,6 +149,10 @@ class Scheduler:
                 return
             job.slot, job.start = slot, time.monotonic()
             self.active[slot] = job
+            if self.metrics:
+                job.concurrency_start = len(self.active)
+                for active in self.active.values():
+                    active.concurrency_peak = max(active.concurrency_peak, len(self.active))
             self.reading.append(job)
             self.waiting = None
 
@@ -126,31 +164,12 @@ class Scheduler:
             self.cached[job.slot] = (job.salt, job.ids)
         else:
             self.pool.release(job.slot)
+        now = time.monotonic()
+        timings = job.timings(now) if job.first else None
         if reason != "cancel":
-            now = time.monotonic()
-            job.send(
-                dict(
-                    finish=reason,
-                    completion_tokens=job.generated,
-                    reused=job.reused,
-                    timings=dict(
-                        prompt_n=len(job.ids) - job.reused,
-                        verification_windows=job.windows,
-                        short_windows=job.short_windows,
-                        draft_accepted=job.accepted,
-                        draft_verified=job.verified,
-                        draft_acceptance=job.accepted / max(1, job.verified),
-                        tokens_per_window=(job.generated - 1) / max(1, job.windows),
-                        vision_ms=job.media_ms,
-                        predicted_n=job.generated,
-                        queue_ms=1000 * (job.start - job.created),
-                        prompt_ms=1000 * (job.first - job.start),
-                        predicted_ms=1000 * (now - job.first),
-                        prompt_per_second=(len(job.ids) - job.reused) / max(job.first - job.start, 1e-9),
-                        predicted_per_second=(job.generated - 1) / max(now - job.first, 1e-9),
-                    ),
-                )
-            )
+            job.send(dict(finish=reason, completion_tokens=job.generated, reused=job.reused, timings=timings))
+        if self.metrics:
+            self.metrics.record(job, reason, now, timings)
 
     def emit(self, job, tokens):
         if not job.generated:
@@ -221,6 +240,7 @@ class Scheduler:
                 if not 1 <= count < len(result):
                     raise RuntimeError("invalid verification count")
                 job.windows += 1
+                job.batch_sum += len(batch)
                 job.short_windows += int(width < BLOCK)
                 job.verified += len(result) - 2
                 job.accepted += count - 1
@@ -235,3 +255,16 @@ class Scheduler:
             self.closed.set()
             for job in self.active.values():
                 job.send(None)
+            if self.metrics:
+                now = time.monotonic()
+                for job in self.active.values():
+                    self.metrics.record(job, "error", now)
+                if self.waiting is not None:
+                    self.metrics.record(self.waiting, "error", now)
+                while True:
+                    try:
+                        job = self.pending.get_nowait()
+                    except queue.Empty:
+                        break
+                    self.metrics.record(job, "error", now)
+                self.metrics.close()
