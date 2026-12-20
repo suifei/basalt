@@ -35,6 +35,10 @@ def main():
     p.add_argument("--attention", choices=("paged", "auto"), default="auto")
     p.add_argument("--draft-temperature", type=float, default=1.0)
     p.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--long-decode", action="store_true")
+    p.add_argument("--verify-width", type=int, default=0, choices=(0, 4, 8, 12, 16))
+    p.add_argument("--calibrate-draft", action="store_true")
+    p.add_argument("--tune-kv", action="store_true")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--run-gpu", action="store_true")
     args = p.parse_args()
@@ -44,6 +48,10 @@ def main():
         p.error("invalid reservation, slot count or duplicate aliases")
     if not 0.1 <= args.draft_temperature <= 3.0:
         p.error("draft temperature must be in [0.1, 3]")
+    if (args.verify_width or args.calibrate_draft) and not args.long_decode:
+        p.error("candidate widths and calibration require --long-decode")
+    if args.long_decode and (not args.adaptive or args.speculative != "rejection"):
+        p.error("dynamic decoding requires adaptive rejection sampling")
     args.greedy = False
     check_config(Path(args.model), False)
     check_config(Path(args.draft), True)
@@ -66,6 +74,10 @@ def main():
                 speculative=args.speculative,
                 adaptive=args.adaptive,
                 draft_temperature=args.draft_temperature,
+                long_decode=args.long_decode,
+                verify_width=args.verify_width,
+                calibrate_draft=args.calibrate_draft,
+                tune_kv=args.tune_kv,
                 context=args.context,
                 kv_bytes_per_rank=cache.nbytes(),
                 gpu_requested=args.run_gpu,

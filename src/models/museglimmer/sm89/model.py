@@ -94,7 +94,7 @@ def choose(scores, ids, greedy, settings=None):
     return ids.gather(1, idx).flatten()
 
 
-def verify_draw(proposed, draft_ids, draft_probs, uniforms, ids, p):
+def verify_draw(proposed, draft_ids, draft_probs, uniforms, ids, p, ratios=None):
     """Accept with min(1, p(x)/q(x)), else draw from the normalized positive residual.
 
     The last row has no proposal and always draws from the unmodified target.
@@ -113,7 +113,12 @@ def verify_draw(proposed, draft_ids, draft_probs, uniforms, ids, p):
     indices = inverse_cdf(weights, uniforms[:, :, 1:])
     correction = ids.gather(-1, indices).view(b, width)
     selected = torch.where(accept, proposed, correction[:, :-1])
-    return torch.cat((selected, correction[:, -1:]), 1).flatten()
+    target = torch.cat((selected, correction[:, -1:]), 1).flatten()
+    if ratios is None:
+        return target
+    from decode_policy import overlap_scores
+
+    return target, overlap_scores(matches, p, q, ratios, accept)
 
 
 def accepted_window(proposal, target):
@@ -135,6 +140,7 @@ class Muse:
         self.setup(args)
 
     def setup(self, args):
+        self.kv_plans = {}
         self.ipc, self.ipc_sizes = None, ()
         self.varlen = None
         self.linear = F.linear
@@ -154,20 +160,28 @@ class Muse:
             return self.ipc.all_reduce(x)
         return reduce_sum(x)
 
-    def attend(self, q, k, v, cache, addr, window, causal):
+    def attend(self, q, k, v, cache, addr, window, causal, fold=0):
         # The wheel can read a paged cache but may be compiled without append.
         # Hide stale rejected rows past the logical end, including after wrap.
         b = len(addr.lengths)
         for dst, src in zip(cache.unbind(0), (k, v)):
             dst.flatten(0, 1).index_copy_(0, addr.rows, src.flatten(0, 1))
         q = q.view(b, -1, *q.shape[-2:])
-        out = self.fa(
-            q,
+        length = addr.lengths
+        query = q
+        if fold:
+            assert causal and not window and b == 1 and q.shape[2] == 8
+            # All query heads see the same historical KV. Only the new
+            # positions require a distinct causal mask for each query.
+            query = q.view(1, -1, 1, D)
+            length = length - q.shape[1]
+        result = self.fa(
+            query,
             cache[0],
             cache[1],
             None,
             None,
-            addr.lengths,
+            length,
             None,
             None,
             None,
@@ -176,13 +190,14 @@ class Muse:
             None,
             None,
             1 / math.sqrt(D),
-            causal,
+            causal and not fold,
             WINDOW - 1 if window else -1,
-            0 if causal else -1,
+            0 if causal and not fold else -1,
             0.0,
             False,
-            0,
-        )[0]
+            fold,
+        )
+        out = self.native.merge(q, k, v, *result[:2]) if fold else result[0]
         return out.reshape(b * q.shape[1], -1)
 
     def commit_draft(self, taps, loc, cs):
@@ -194,7 +209,7 @@ class Muse:
             cache[0].flatten(0, 1).index_copy_(0, loc, rotate(norm(k, w.kn), cs))
             cache[1].flatten(0, 1).index_copy_(0, loc, v)
 
-    def attention_block(self, i, w, act, cs, full, ring, dense):
+    def attention_block(self, i, w, act, cs, full, ring, dense, fold=0):
         local = i % 4 != 3
         fused = self.linear(act, w.qkv)
         q, k, v = self.native.qkv(fused, cs if local else None)
@@ -203,7 +218,7 @@ class Muse:
         if span is not None:
             att = span.run(self.varlen, q, k, v, cache, local)
         else:
-            att = self.attend(q, k, v, cache, ring if local else full, local, True)
+            att = self.attend(q, k, v, cache, ring if local else full, local, True, 0 if local else fold)
         return self.linear(self.native.gate(fused, att), w.o)
 
     def prefill_overlap(self, tokens, slot, off, head, vision, keep, lanes):
@@ -264,7 +279,9 @@ class Muse:
             scores, ids = top_candidates(F.linear(act[-1:], self.m.head), self.rank)
             return self.native.cap(scores), ids
 
-    def forward(self, tokens, pos, head, slots=None, limit=None, vision=None, keep=None, dense=(None, None)):
+    def forward(
+        self, tokens, pos, head, slots=None, limit=None, vision=None, keep=None, dense=(None, None), fold=0
+    ):
         m, op = self.m, self.native
         slots = self.single if slots is None else slots
         loc, full_addr, local_addr = self.kv.address(
@@ -278,7 +295,7 @@ class Muse:
         act = norm(x, m.layers[0].pre)
         taps = []
         for i, w in enumerate(m.layers):
-            update = self.reduce(self.attention_block(i, w, act, cs, full_addr, local_addr, dense))
+            update = self.reduce(self.attention_block(i, w, act, cs, full_addr, local_addr, dense, fold))
             act = op.residual(x, update, w.post, w.mid)
             update = self.reduce(self.linear(op.gate(self.linear(act, w.gu)), w.down))
             nxt = m.layers[i + 1].pre if i + 1 < len(m.layers) else m.norm
@@ -338,9 +355,12 @@ class Muse:
         width=BLOCK,
         seeds=None,
         draft_temperature=1.0,
+        ratios=None,
     ):
         b = len(pos)
         sampled = seeds is not None and self.d and not self.greedy
+        if ratios is not None and not sampled:
+            raise ValueError("calibration requires a sampled proposal")
         if sampled:
             temperature = (settings[:, 0] * draft_temperature).contiguous()
             proposal, info = self.propose(anchor, pos, slots, limit, width, (seeds, pos, temperature))
@@ -348,11 +368,14 @@ class Muse:
             proposal = self.propose(anchor, pos, slots, limit, width) if self.d else anchor
         if settings is not None:
             settings = settings.repeat_interleave(len(proposal) // b, dim=0)
-        candidates = self.forward(proposal, pos, len(proposal), slots, limit)
+        fold = self.kv_plans.get((limit, width), 0) if b == 1 and self.d else 0
+        candidates = self.forward(proposal, pos, len(proposal), slots, limit, fold=fold)
         if sampled:
             scores, ids = candidates
             p = probabilities(scores, settings).view(b, width, -1)
-            target = verify_draw(*info, ids.view(b, width, -1), p)
+            target = verify_draw(*info, ids.view(b, width, -1), p, ratios)
+            if ratios is not None:
+                target, diagnostics = target
             dist.broadcast(target, src=0)
         else:
             if draws is not None:
@@ -361,4 +384,6 @@ class Muse:
                 settings = torch.cat((settings, uniform), 1)
             target = self.sample(candidates, settings)
         result = accepted_window(proposal.view(b, -1), target.view(b, -1))
+        if ratios is not None:
+            result = torch.cat((result, diagnostics), 1)
         return result.flatten() if slots is None else result

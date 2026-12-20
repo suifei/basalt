@@ -1,0 +1,252 @@
+"""Offline checks for the isolated TP4 candidate. No model or GPU allocation."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from check import Reference
+from decode_policy import FACTORS, SCALE, WIDTHS, Policy
+from model import Muse, verify_draw
+from pages import Address, PAGE, pages
+from scheduler import Job, Scheduler
+from worker import Runner
+
+
+class ControlTests(unittest.TestCase):
+    def test_censor_cost_and_recovery(self):
+        p = Policy()
+
+        def phase(count, costs):
+            widths = []
+            for _ in range(256):
+                w = p.choose()
+                widths.append(w)
+                p.observe(w, min(count, w), costs[WIDTHS.index(w)], [])
+            return widths
+
+        first = phase(1, [0.02, 0.04, 0.05, 0.06])
+        self.assertEqual(set(first), set(WIDTHS))
+        self.assertGreater(first[-64:].count(4), 55)
+        self.assertEqual(p.reached[:2], [256, 0])
+        self.assertEqual(p.hits[0], 0)
+        second = phase(16, [0.03] * 4)
+        self.assertGreater(second[-64:].count(16), 55)
+        self.assertEqual(p.hits[0], 256)
+        self.assertEqual(p.hits[3], p.reached[3])
+        self.assertEqual(p.reached[3], sum(w > 4 for w in second))
+        self.assertEqual(sum(p.temperatures), 512)
+        self.assertEqual(p.metrics()["pos1_reached"], 512)
+        self.assertEqual(Policy().calls, 0)
+        self.assertEqual(Policy(12).choose(), 12)
+
+    def test_overlap_ignores_rejected_suffix(self):
+        batch = 2
+        ids = torch.tensor([1, 2, 3]).expand(batch, 4, 3)
+        draft = torch.tensor([2, 1]).expand(batch, 3, 2)
+        q = torch.tensor([0.8, 0.2]).expand(batch, 3, 2)
+        p = torch.tensor([0.4, 0.1, 0.5]).expand(batch, 4, 3).clone()
+        p[:, 1:] = torch.tensor([0.2, 0.8, 0.0])
+        proposed = draft[:, :, 0]
+        u = torch.zeros(batch, 4, 2)
+        u[0, 0, 0] = 0.99
+        factors = torch.tensor([[1.0, 2.0], [1.0, 2.0]])
+        args = (proposed, draft, q, u, ids, p)
+        tokens, metrics = verify_draw(*args, ratios=factors)
+        self.assertTrue(torch.equal(tokens, verify_draw(*args)))
+        self.assertEqual(metrics[0, 0].item(), round(0.3 * SCALE))
+        self.assertEqual(metrics[0, 1].item(), round((0.1 + 1 / 17) * SCALE))
+        self.assertEqual(metrics[1, 0].item(), round((0.3 + 2) / 3 * SCALE))
+        ctrl = Policy()
+        for _ in range(16):
+            ctrl.observe(8, 2, 0.04, [100, 200, 300, 400, 10000])
+        self.assertEqual(ctrl.index, 4)
+
+    def test_sampling_preserved_across_temperatures(self):
+        gen = torch.Generator().manual_seed(42)
+        b = 20000
+        ids = torch.arange(3).expand(b, 4, 3)
+        target = torch.tensor([0.45, 0.35, 0.20]).expand(b, 4, 3)
+        grid = torch.tensor(FACTORS)[None]
+        for factor in FACTORS:
+            q = (torch.tensor([1.5, 0.8, -0.8]) / factor).softmax(0)
+            chosen = torch.multinomial(q, b * 3, replacement=True, generator=gen).view(b, 3)
+            uniforms = torch.rand(b, 4, 2, generator=gen)
+            args = (chosen, ids[:, :3], q.expand(b, 3, 3), uniforms, ids, target)
+            result, scores = verify_draw(*args, ratios=factor / grid)
+            self.assertTrue(result.equal(verify_draw(*args)))
+            self.assertTrue(((scores >= 0) & (scores <= SCALE)).all())
+            empirical = torch.bincount(result.view(b, 4)[:, 0], minlength=3) / b
+            torch.testing.assert_close(empirical, target[0, 0], atol=0.015, rtol=0)
+
+    def test_runner_inputs(self):
+        class Fake:
+            device = "cpu"
+            kv = SimpleNamespace(slots=32, context=1048576)
+
+            def step(self, *args):
+                return args
+
+        config = SimpleNamespace(
+            long_decode=True, calibrate_draft=True, draft_temperature=0.8, tune_kv=True, speculative="rejection"
+        )
+        r = Runner(Fake(), True, config)
+        for pos in (8191, 8192, 131072, 262143, 280332, 393216, 524288, 1048559):
+            args = r.decode([(0, pos, 3, (1.0, 0.95, 64), 1.25)], 8)
+            self.assertEqual(
+                args[3], next(n for n in (8192, 131072, 262144, 393216, 524288, 1048576) if n > pos)
+            )
+            self.assertEqual(args[4].shape, (1, 3))
+            self.assertEqual(args[-2].item(), 1.0)
+            self.assertEqual(args[-1].shape, (1, len(FACTORS)))
+        multi = r.decode([(0, 99, 0, (1.0, 0.95, 64)), (1, 222, 3, (0.6, 0.90, 4))])
+        self.assertEqual(multi[4].shape, (2, 3))
+        self.assertIsNone(multi[-1])
+
+    def test_step_keeps_scores_outside_tokens(self):
+        class FakeMuse:
+            device = "cpu"
+            greedy = False
+            d = True
+            kv = SimpleNamespace(slots=32, context=1048576)
+            kv_plans = {(393216, w): 64 for w in WIDTHS}
+            step = Muse.step
+
+            def propose(self, anchor, pos, slots, limit, width, draw):
+                self.temp = draw[2].item()
+                qids = torch.arange(16, dtype=torch.int32).expand(1, width - 1, 16)
+                q = torch.zeros_like(qids, dtype=torch.float32)
+                q[:, :, 1] = 1
+                guesses = qids[:, :, 1]
+                proposal = torch.cat((anchor[:, None], guesses), 1)
+                return proposal.flatten(), (guesses, qids, q, torch.full((1, width, 2), 0.5))
+
+            def forward(self, proposal, pos, head, slots, limit, fold):
+                assert fold == 64
+                logits = torch.zeros(head, 64)
+                logits[:, 1] = 30.0
+                logits[2, 2] = 60.0
+                return logits, torch.arange(64, dtype=torch.int32).expand(head, 64)
+
+        m = FakeMuse()
+        runner = Runner(
+            m,
+            True,
+            SimpleNamespace(
+                tune_kv=True,
+                calibrate_draft=True,
+                long_decode=True,
+                draft_temperature=0.8,
+                speculative="rejection",
+            ),
+        )
+        with patch("model.dist.broadcast") as broadcast:
+            for w in WIDTHS:
+                (row,) = runner(("decode", [(0, 280332, 42, (1.0, 0.95, 64), 1.25)], w))
+                self.assertEqual(m.temp, 1.0)
+                self.assertEqual(row[:4], [3, 1, 1, 2])
+                self.assertEqual(len(row), 1 + w + len(FACTORS))
+                self.assertEqual(row[1 + w :], [66667] * len(FACTORS))
+                self.assertEqual(broadcast.call_args.args[0].numel(), w)
+
+    def test_scheduler_separates_diagnostics(self):
+        args = SimpleNamespace(
+            context=2048, budget=5120, slots=2, chunk=64, long_decode=True, calibrate_draft=True, adaptive=True
+        )
+        windows = []
+
+        def dispatch(cmd):
+            if cmd[0] == "prefill":
+                return 7
+            if cmd[0] != "decode":
+                return
+            _, rows, w = cmd
+            single = len(rows) == 1
+            self.assertTrue(all(len(r) == (5 if single else 4) for r in rows))
+            windows.append((len(rows), w))
+            extra = [0, 0, 0, 0, SCALE] if single else []
+            return [[2, 10, 11] + [22] * (w - 2) + extra for _ in rows]
+
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "metrics"
+            with patch.dict("os.environ", BASALT_PERF_LOG=str(f)):
+                sched = Scheduler(args, dispatch)
+            a, b = (Job([1, 2, 3], n, (1.0, 0.95, 64), seed=3) for n in (75, 8))
+            sched.submit(a)
+            sched.tick()
+            sched.tick()
+            sched.submit(b)
+            for _ in range(100):
+                sched.tick()
+                if not sched.active:
+                    break
+            sched.metrics.close()
+            self.assertEqual((a.generated, b.generated), (75, 8))
+            self.assertIn((2, 16), windows)
+            self.assertEqual(a.verified, sum(w - 1 for _, w in windows))
+            self.assertEqual(a.accepted, len(windows))
+            self.assertEqual(a.policy.index, 4)
+            self.assertEqual(a.policy.calls, sum(n == 1 for n, _ in windows))
+            emitted = [t for msg in a.output.queue if isinstance(msg, list) for t in msg]
+            self.assertEqual(emitted, [7] + [10, 11] * 37)
+            log = [json.loads(x) for x in f.read_text(encoding="utf8").splitlines()]
+            self.assertEqual(len(log), 2)
+            self.assertEqual(log[-1]["pos1_reached"], a.policy.calls)
+            self.assertFalse(any(type(v) is str for row in log for k, v in row.items() if k != "status"))
+
+
+class AttentionTests(unittest.TestCase):
+    def test_fragmented_history_and_causal_suffix(self):
+        def fa(q, kc, vc, k, v, pos, *args):
+            if args[8]:
+                return Reference.fa(q, kc, vc, k, v, pos, *args)
+            self.assertEqual(q.shape[2], 1)
+            self.assertIn(args[-1], (32, 64, 128))
+            table = args[4]
+
+            def unpack(t):
+                return t[table[0, : pages(int(pos[0]))]].reshape(-1, 128)[: int(pos[0])].float()
+
+            logits = q.reshape(-1, 128).float() @ unpack(kc).T / (128**0.5)
+            return (logits.softmax(-1) @ unpack(vc)).reshape_as(q).bfloat16(), logits.logsumexp(-1)
+
+        def merge(q, k, v, h, lse):
+            rows = q.shape[1]
+            state = h.view(rows, 8, 128).float()
+            z = lse.view(rows, 8, 1)
+            for t in range(rows):
+                dot = (q[0, t:].float() * k[0, t].float()).sum(-1, keepdim=True) / (128**0.5)
+                next_z = torch.logaddexp(z[t:], dot)
+                state[t:] = state[t:] * (z[t:] - next_z).exp() + v[0, t].float() * (dot - next_z).exp()
+                z[t:] = next_z
+            return state.bfloat16().view_as(q)
+
+        m = SimpleNamespace(fa=fa, native=SimpleNamespace(merge=merge))
+        gen = torch.Generator().manual_seed(31)
+
+        def random(*shape):
+            return torch.randn(*shape, generator=gen, dtype=torch.bfloat16)
+
+        for n in WIDTHS:
+            for pos in (1, 255, 256, 509):
+                table = torch.tensor([[3, 0, 2, 1]], dtype=torch.int32)
+                where = torch.arange(pos, pos + n)
+                rows = table[0, where // PAGE] * PAGE + where % PAGE
+                addr = Address(rows.long(), torch.tensor([pos + n], dtype=torch.int32), table)
+                q = random(1, n, 8, 128) * 3.87
+                k, v = random(1, n, 1, 128), random(1, n, 1, 128)
+                k[0, -1] = q[0, 0, 0] * 2
+                cache = random(2, 4, PAGE, 1, 128)
+                copy = cache.clone()
+                expected = Muse.attend(m, q, k, v, cache, addr, False, True)
+                actual = Muse.attend(m, q, k, v, copy, addr, False, True, 64)
+                self.assertTrue(cache.equal(copy))
+                torch.testing.assert_close(actual.float(), expected.float(), rtol=0.025, atol=0.004)
+
+
+if __name__ == "__main__":
+    unittest.main()

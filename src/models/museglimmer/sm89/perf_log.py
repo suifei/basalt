@@ -72,6 +72,8 @@ class PerformanceLog(RotatingFileHandler):
                 "draft_acceptance": job.accepted / job.verified if job.verified else None,
                 "tokens_per_window": timings["tokens_per_window"] if job.windows and measured else None,
             }
+            if job.policy is not None:
+                fields.update(job.policy.metrics())
             if any(type(value) not in (int, float, type(None)) for k, value in fields.items() if k != "status"):
                 raise TypeError("non-numeric scheduler metric")
             line = json.dumps(fields, allow_nan=False, separators=(",", ":"))

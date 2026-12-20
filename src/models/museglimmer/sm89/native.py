@@ -28,6 +28,7 @@ class Kernels:
         lib = self.lib = ct.CDLL(str(Path(library).resolve()))
         for name, nptr, nint in (
             ("qkv", 5, 1),
+            ("merge", 6, 1),
             ("gate", 3, 1),
             ("residual", 5, 1),
             ("cap", 2, 2),
@@ -57,6 +58,15 @@ class Kernels:
         v = torch.empty_like(k)
         self._call(self.lib.sm89_qkv, (fused, cs, q, k, v), n)
         return q, k, v
+
+    def merge(self, q, k, v, history, lse):
+        n = q.shape[1]
+        assert q.shape == (1, n, 8, 128) and k.shape == v.shape == (1, n, 1, 128)
+        assert history.shape == (1, n * 8, 1, 128) and lse.numel() == n * 8 and lse.dtype == torch.float32
+        assert all(x.dtype == BF and x.is_contiguous() for x in (q, k, v, history))
+        out = torch.empty_like(q)
+        self._call(self.lib.sm89_merge, (q, k, v, history, lse.contiguous(), out), n)
+        return out
 
     def gate(self, fused, attn=None):
         n = len(fused)

@@ -40,6 +40,87 @@ def start_ipc(path, sizes, device):
         raise
 
 
+def tune_history(m, limits, widths):
+    """Compare against paged FA2 before the first request owns any cache pages."""
+    import statistics
+
+    from pages import Address, pages
+    from weights import BLOCK
+
+    bins = [n for n in limits if n > 131072]
+    if not bins:
+        return
+    device = m.device
+    gen = torch.Generator(device=device).manual_seed(5125)
+    # Unowned KV is scratch during warmup. Bind deliberately noncontiguous pages.
+    cache = m.kv.full[0]
+    count = pages(max(bins) + BLOCK)
+    cache[:, :count].normal_(generator=gen)
+    table = torch.randperm(count, device=device, dtype=torch.int32, generator=gen)[None]
+    options = (0, 32, 64, 128)
+    for limit in bins:
+        start = 280319 if limit == 393216 else limit - 257
+        blocks = table[:, : pages(limit + BLOCK)]
+        for n in widths:
+
+            def data(heads):
+                return torch.randn((1, n, heads, D), device=device, dtype=BF, generator=gen)
+
+            q, k, v = data(8) * 3.87, data(1), data(1)
+            # Force a visible causal suffix even for a million random keys.
+            k[0, 0, 0].copy_(q[0, 0, 0] * 0.15)
+            k[0, -1, 0].copy_(q[0, 0, 1] * 0.15)
+
+            def at(pos):
+                logical = torch.arange(pos, pos + n, device=device)
+                pages_used = blocks[0].index_select(0, logical // PAGE).long()
+                return Address(
+                    pages_used * PAGE + logical % PAGE,
+                    torch.tensor([pos + n], dtype=torch.int32, device=device),
+                    blocks,
+                )
+
+            example = at(start)
+
+            def run(plan, addr=example):
+                return m.attend(q, k, v, cache, addr, False, True, plan)
+
+            checks = [(addr, run(0, addr)) for addr in (example, at(limit - 1))]
+            costs = []
+            for plan in options:
+                valid = True
+                for addr, reference in checks:
+                    try:
+                        y = run(plan, addr)
+                        torch.testing.assert_close(y.float(), reference.float(), rtol=0.025, atol=0.004)
+                    except (AssertionError, IndexError):
+                        valid = False
+                        break
+                if not valid:
+                    costs.append(float("inf"))
+                    continue
+                times = []
+                for _ in range(5):
+                    a, b = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                    a.record()
+                    run(plan)
+                    b.record()
+                    b.synchronize()
+                    times.append(a.elapsed_time(b))
+                costs.append(statistics.median(times))
+            worst = torch.tensor(costs, device=device)
+            dist.all_reduce(worst, op=dist.ReduceOp.MAX)
+            costs = worst.tolist()
+            win = min(range(len(costs)), key=costs.__getitem__)
+            if not math.isfinite(costs[0]):
+                raise RuntimeError("invalid paged attention reference")
+            choice = options[win] if costs[win] < costs[0] * 0.95 else 0
+            if choice:
+                m.kv_plans[limit, n] = choice
+            if m.rank == 0:
+                print("KV plan", limit, n, "max-rank ms", costs, "split", choice, flush=True)
+
+
 class Span:
     """One causal prefill chunk, represented by an exact contiguous KV view."""
 

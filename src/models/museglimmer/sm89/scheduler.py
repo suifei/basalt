@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from decode_policy import FACTORS, Policy
 from perf_log import PerformanceLog
 from pages import Pool, WINDOW, pages
 from weights import BLOCK
@@ -42,6 +43,7 @@ class Job:
     concurrency_start: int = 0
     concurrency_peak: int = 0
     batch_sum: int = 0
+    policy: Policy | None = None
 
     def timings(self, now):
         return dict(
@@ -83,6 +85,9 @@ class Scheduler:
         self.chunk = args.chunk
         self.context = args.context
         self.adaptive = getattr(args, "adaptive", False)
+        self.dynamic = getattr(args, "long_decode", False)
+        self.fixed = getattr(args, "verify_width", 0)
+        self.calibrate = getattr(args, "calibrate_draft", False)
         self.pending = queue.Queue(64)
         self.active, self.cached = {}, {}
         self.reading = deque()
@@ -233,12 +238,28 @@ class Scheduler:
             break
         if batch:
             rows = [(j.slot, len(j.ids) + j.generated - 1, j.anchor, j.sampling) for j in batch]
-            width = batch[0].verification_width() if self.adaptive and len(batch) == 1 else BLOCK
+            single = len(batch) == 1
+            width = batch[0].verification_width() if self.adaptive and single else BLOCK
+            policy = None
+            if single and self.dynamic:
+                job = batch[0]
+                if job.policy is None:
+                    job.policy = Policy(self.fixed)
+                policy = job.policy
+                width = policy.choose()
+                if self.calibrate:
+                    rows[0] = (*rows[0], FACTORS[policy.index])
+            start = time.monotonic()
             results = self.dispatch(("decode", rows, width))
+            elapsed = time.monotonic() - start
             for job, result in zip(batch, results, strict=True):
                 count = result[0]
-                if not 1 <= count < len(result):
+                extra = len(FACTORS) if policy and self.calibrate else 0
+                if (policy and len(result) != 1 + width + extra) or not 1 <= count < len(result) - extra:
                     raise RuntimeError("invalid verification count")
+                if policy:
+                    policy.observe(width, count, elapsed, result[width + 1 :])
+                    result = result[: width + 1]
                 job.windows += 1
                 job.batch_sum += len(batch)
                 job.short_windows += int(width < BLOCK)

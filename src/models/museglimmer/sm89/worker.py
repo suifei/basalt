@@ -7,13 +7,13 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from decode_policy import FACTORS, WIDTHS
 from model import Muse
-from fast import spans, start_ipc
+from fast import spans, start_ipc, tune_history
 from media import DeviceVision
-from weights import BLOCK
 from parity import check_gpu, check_dense
 from scheduler import Scheduler
-from weights import BF, H, TP
+from weights import BF, BLOCK, H, TP
 
 
 class Runner:
@@ -24,6 +24,9 @@ class Runner:
         self.lanes = getattr(args, "tiles", 1)
         self.draft_temperature = getattr(args, "draft_temperature", 1.0)
         self.adaptive = getattr(args, "adaptive", False)
+        self.long_decode = getattr(args, "long_decode", False)
+        self.tune_kv = getattr(args, "tune_kv", False)
+        self.grid = torch.tensor(FACTORS, device=self.dev) if getattr(args, "calibrate_draft", False) else None
         self.draws, self.seeds = None, None
         if getattr(args, "speculative", "match") == "rejection":
             self.seeds = torch.zeros(model.kv.slots, dtype=torch.int64, device=self.dev)
@@ -33,15 +36,22 @@ class Runner:
     def step(self, buf, limit, width):
         slot, pos, anchor = buf[:, :3].int().T.contiguous()
         seeds = None if self.seeds is None else self.seeds.index_select(0, slot)
+        temperature, ratios = self.draft_temperature, None
+        if self.grid is not None and len(buf) == 1:
+            factor = buf[:, 6]
+            ratios = factor[:, None] / self.grid
+            temperature = factor * temperature
         return self.model.step(
-            anchor, pos, slot, limit, buf[:, 3:], self.draws, width, seeds, self.draft_temperature
+            anchor, pos, slot, limit, buf[:, 3:6], self.draws, width, seeds, temperature, ratios
         )
 
     def decode(self, rows, width=BLOCK):
         b = len(rows)
         end = max(r[1] for r in rows) + 1
-        limit = next((n for n in (8192, 131072) if end <= n), self.model.kv.context)
-        data = torch.tensor([(s, p, a, *opts) for s, p, a, opts in rows], dtype=torch.float32, device=self.dev)
+        limit = next(n for n in self.limits() if end <= n)
+        data = torch.tensor(
+            [(s, p, a, *opts, *extra) for s, p, a, opts, *extra in rows], dtype=torch.float32, device=self.dev
+        )
         graph = self.graphs.get((b, limit, width))
         if graph is None:
             return self.step(data, limit, width)
@@ -106,6 +116,13 @@ class Runner:
             self.lanes = tests[costs.argmin().item()]
         print("selected prefill tiles", self.lanes, "rank", m.rank, flush=True)
 
+    def limits(self):
+        ctx = self.model.kv.context
+        limits = {8192, min(131072, ctx), ctx}
+        if self.tune_kv:
+            limits.update(n for n in (262144, 393216, 524288) if n < ctx)
+        return sorted(limits)
+
     def warm(self, sizes):
         m = self.model
         for i in range(max(sizes)):
@@ -113,13 +130,15 @@ class Runner:
         if self.eager:
             return
         shapes = [(b, 8192, BLOCK) for b in sizes]
-        for limit in sorted({8192, min(131072, m.kv.context), m.kv.context}):
+        for limit in self.limits():
             if limit > 8192:
                 shapes.append((1, limit, BLOCK))
             if self.adaptive:
-                shapes.append((1, limit, 8))
+                shapes.extend((1, limit, w) for w in (WIDTHS[:-1] if self.long_decode else (8,)))
         for b, limit, width in shapes:
-            buf = torch.tensor([(i, 0, 1, 1.0, 0.95, 64.0) for i in range(b)], device=self.dev)
+            extra = [1.0] if b == 1 and self.grid is not None else []
+            pos = int((limit, width) in m.kv_plans and b == 1)
+            buf = torch.tensor([(i, pos, 1, 1.0, 0.95, 64.0, *extra) for i in range(b)], device=self.dev)
             for _ in range(3):
                 reference = self.step(buf, limit, width).clone()
             torch.cuda.synchronize()
@@ -214,7 +233,7 @@ def worker(rank, args, init, pipe):
             model = Muse(args, rank)
             runner = Runner(model, args.eager, args)
             if args.comm == "ipc":
-                model.ipc_sizes = (8, 16, 32, 64, 128, 256, 512)
+                model.ipc_sizes = ((4, 12) if runner.long_decode else ()) + (8, 16, 32, 64, 128, 256, 512)
                 with torch.inference_mode(False):
                     model.ipc = start_ipc(args.ipc_cache, model.ipc_sizes, model.device)
             if args.attention == "auto":
@@ -236,10 +255,13 @@ def worker(rank, args, init, pipe):
                 from linear import Linear
 
                 model.linear = Linear(model)
-                for field in ("qkv", "o", "gu", "down"):
-                    model.linear.tune([getattr(w, field) for w in model.m.layers[:6]])
+                for rows in WIDTHS if runner.long_decode else (BLOCK,):
+                    for field in ("qkv", "o", "gu", "down"):
+                        model.linear.tune([getattr(w, field) for w in model.m.layers[:6]], rows)
             validate(model, args.oracle)
             runner.select_prefill()
+            if runner.tune_kv:
+                tune_history(model, runner.limits(), WIDTHS if runner.long_decode else (8, BLOCK))
             runner.warm([s for s in (1, 2, 4, 8, 16) if s <= args.slots])
             torch.cuda.empty_cache()
             torch.cuda.synchronize()

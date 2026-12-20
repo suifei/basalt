@@ -204,6 +204,33 @@ Both returned the requested color. A tool call round trip returned the injected 
 A separate deterministic retrieval request with 130,816 input tokens recovered two markers
 in order. Its 4,989.92 prompt and 221.33 generated tokens/s are specific to that task.
 
+## Long-context decoder experiment
+
+The opt-in candidate keeps the full bidirectional proposal block. A job can vary
+the number of positions passed to the verifier. It estimates the expected number
+of emitted tokens from the conditional prefix survival probabilities and divides
+by the median cost of each width. The last untested position in a short window
+does not count as a miss. Every job starts fresh. Multi-request batches retain
+the original width and temperature.
+
+For temperature calibration the sampler scores alternatives using the overlap of
+the normalized target and reweighted draft on reached positions. Only future
+windows can use the new temperature. The current draw and rejection correction
+always use the same proposal. The target temperature, top-k and top-p stay fixed.
+
+The long-context attention candidate views the eight local queries per position
+as rows sharing one historical KV head. A separate warp per query merges that
+prefix with the causal suffix using the prefix log-sum-exp. Startup compares
+the result with paged attention on shuffled pages and at bucket boundaries.
+Selection uses the maximum of the four rank medians and requires a 5% margin.
+Numerical agreement on these probes does not establish model-level parity.
+
+Run `check_long_decode.py` for CPU checks. The optional scalar diagnostics count
+positions reached and accepted, windows per temperature band and per-width cost
+and output counts before stop truncation. They describe single-stream verification
+only. Use the overall scheduler timings for actual throughput. Hardware speed
+and quality comparisons are pending.
+
 ## Production request metrics
 
 Set `BASALT_PERF_LOG` to a private, local, writable JSONL file on Linux. Leave it unset

@@ -42,6 +42,43 @@ __global__ void prepare(const B* __restrict__ fused, const float* __restrict__ c
     }
 }
 
+// One warp per (position, Q head). Merge the noncausal shared prefix
+// with this row's causal suffix. The prefix logsumexp is in natural units.
+__global__ void merge_tail(const B* q, const B* k, const B* v, const B* history,
+                           const float* lse, B* dst) {
+    const int r = blockIdx.x, lane = threadIdx.x;
+    const int end = r / 8;
+    float x[4], y[4], z = 1.f, m = lse[r];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int u = r * D + lane + i * 32;
+        x[i] = __bfloat162float(q[u]);
+        y[i] = __bfloat162float(history[u]);
+    }
+    for (int t = 0; t <= end; ++t) {
+        float score = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            score = fmaf(x[i], __bfloat162float(k[t * D + lane + i * 32]), score);
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) score += __shfl_xor_sync(0xffffffff, score, d);
+        score *= rsqrtf(float(D));
+        const float next = fmaxf(m, score);
+        const float keep = expf(m - next), add = expf(score - next);
+        z = fmaf(z, keep, add);
+        m = next;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            y[i] = fmaf(y[i], keep, add * __bfloat162float(v[t * D + lane + i * 32]));
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        dst[r * D + lane + i * 32] = __float2bfloat16_rn(y[i] / z);
+    }
+}
+
 template<bool Mlp>
 __global__ void gate(const B* fused, const B* attn, B* y, int n) {
     constexpr int width = Mlp ? 4992 : Q;
@@ -54,6 +91,13 @@ __global__ void gate(const B* fused, const B* attn, B* y, int n) {
     y[i] = __float2bfloat16_rn((Mlp ? a : 1.f) * b / (1.f + __expf(-a)));
 }
 } // namespace
+
+extern "C" int sm89_merge(const B* q, const B* k, const B* v, const B* history, const float* lse,
+                           B* dst, int n, cudaStream_t st) {
+    if (n < 1 || n > 16) return cudaErrorInvalidValue;
+    merge_tail<<<n * 8, 32, 0, st>>>(q, k, v, history, lse, dst);
+    return cudaGetLastError();
+}
 
 extern "C" int sm89_qkv(const B* fused, const float* cs, B* q, B* k, B* v, int rows, cudaStream_t st) {
     prepare<<<(rows * 9 + 3) / 4, 128, 0, st>>>(fused, cs, q, k, v, rows);
