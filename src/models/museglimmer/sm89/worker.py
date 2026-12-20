@@ -27,6 +27,7 @@ class Runner:
         self.long_decode = getattr(args, "long_decode", False)
         self.tune_kv = getattr(args, "tune_kv", False)
         self.ranked = getattr(args, "adaptive_tree", False)
+        self.rescue = getattr(args, "rescue_tree", False)
         self.grid = torch.tensor(FACTORS, device=self.dev) if getattr(args, "calibrate_draft", False) else None
         self.draws, self.seeds = None, None
         if getattr(args, "speculative", "match") == "rejection":
@@ -34,7 +35,7 @@ class Runner:
         else:
             self.draws = torch.zeros((model.kv.slots, model.capacity), dtype=torch.float32, device=self.dev)
 
-    def step(self, buf, limit, width):
+    def step(self, buf, limit, width, rescue=False):
         slot, pos, anchor = buf[:, :3].int().T.contiguous()
         seeds = None if self.seeds is None else self.seeds.index_select(0, slot)
         temperature, ratios = self.draft_temperature, None
@@ -48,19 +49,31 @@ class Runner:
                 ratios = factor[:, None] / self.grid
                 temperature = factor * temperature
         return self.model.step(
-            anchor, pos, slot, limit, buf[:, 3:6], self.draws, width, seeds, temperature, ratios
+            anchor,
+            pos,
+            slot,
+            limit,
+            buf[:, 3:6],
+            self.draws,
+            width,
+            seeds,
+            temperature,
+            ratios,
+            **({"rescue": True} if rescue else {}),
         )
 
-    def decode(self, rows, width=BLOCK):
+    def decode(self, rows, width=BLOCK, rescue=False):
+        if rescue and (not self.rescue or len(rows) != 1 or width != 8):
+            raise ValueError("rescue requires a single width-eight request")
         b = len(rows)
         end = max(r[1] for r in rows) + 1
         limit = next(n for n in self.limits() if end <= n)
         data = torch.tensor(
             [(s, p, a, *opts, *extra) for s, p, a, opts, *extra in rows], dtype=torch.float32, device=self.dev
         )
-        graph = self.graphs.get((b, limit, width))
+        graph = self.graphs.get((b, limit, width, rescue))
         if graph is None:
-            return self.step(data, limit, width)
+            return self.step(data, limit, width, rescue)
         executable, buf, out = graph
         buf.copy_(data)
         executable.replay()
@@ -141,21 +154,24 @@ class Runner:
                 shapes.append((1, limit, BLOCK))
             if self.adaptive:
                 shapes.extend((1, limit, w) for w in (WIDTHS[:-1] if self.long_decode else (8,)))
-        for b, limit, width in shapes:
+        variants = [(*shape, False) for shape in shapes]
+        if self.rescue:
+            variants.extend((1, limit, 8, True) for limit in self.limits())
+        for b, limit, width, rescue in variants:
             extra = [1.0] * (3 if self.ranked else 1) if b == 1 and self.grid is not None else []
-            pos = int((limit, width) in m.kv_plans and b == 1)
+            pos = int(rescue or ((limit, width) in m.kv_plans and b == 1))
             buf = torch.tensor([(i, pos, 1, 1.0, 0.95, 64.0, *extra) for i in range(b)], device=self.dev)
             for _ in range(3):
-                reference = self.step(buf, limit, width).clone()
+                reference = self.step(buf, limit, width, rescue).clone()
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                out = self.step(buf, limit, width)
+                out = self.step(buf, limit, width, rescue)
             graph.replay()
             if not torch.equal(reference, out):
                 graph.reset()
                 raise RuntimeError(f"eager/graph divergence for {b}/{limit}/{width}")
-            self.graphs[b, limit, width] = graph, buf, out
+            self.graphs[b, limit, width, rescue] = graph, buf, out
         torch.cuda.synchronize()
 
     def __call__(self, command):
@@ -265,7 +281,7 @@ def worker(rank, args, init, pipe):
                     for field in ("qkv", "o", "gu", "down"):
                         model.linear.tune([getattr(w, field) for w in model.m.layers[:6]], rows)
             validate(model, args.oracle)
-            if model.tree:
+            if model.tree or model.rescue:
                 check_tree(model)
             runner.select_prefill()
             if runner.tune_kv:
@@ -295,7 +311,7 @@ def check_tree(m):
     def normal(*dims):
         return torch.randn(*dims, dtype=BF, device=device, generator=gen)
 
-    edges = [0, 2, 0, 4, 1, 3, 6, 1] if m.ranked else [0, 1, 2, 3]
+    edges = [0, 2, 0, 4, 1, 3, 6, 1] if m.ranked else [0, 6, 0, 2] if m.rescue else [0, 1, 2, 3]
     parents = torch.tensor(edges, device=device, dtype=torch.int32)
     size = 8 + len(edges)
     q = normal(1, size, 8, 128) * 3.87

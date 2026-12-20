@@ -136,14 +136,14 @@ def branch_tokens(info):
     return ids[:, :4].gather(-1, other).flatten()
 
 
-def ranked_leaves(info):
+def ranked_leaves(info, n=8):
     # Prioritize plausible alternatives on likely-to-be-reached, uncertain edges.
     # Several siblings may share one parent. The primary draw is never resampled.
     proposal, ids, q, _ = info
     chosen = ids[0] == proposal[0, :, None]
     depth = torch.arange(len(q[0]), device=q.device)
     priority = (q[0] * (0.73**depth)[:, None]).masked_fill(chosen, -1)
-    pick = priority.flatten().topk(8).indices
+    pick = priority.flatten().topk(n).indices
     return ids.flatten().index_select(0, pick), (pick // ids.size(2)).int()
 
 
@@ -185,6 +185,7 @@ class Muse:
     def setup(self, args):
         self.kv_plans = {}
         self.ranked = getattr(args, "adaptive_tree", False)
+        self.rescue = getattr(args, "rescue_tree", False)
         self.tree = getattr(args, "draft_tree", False) or self.ranked
         self.ipc, self.ipc_sizes = None, ()
         self.varlen = None
@@ -213,6 +214,34 @@ class Muse:
             dst.flatten(0, 1).index_copy_(0, addr.rows, src.flatten(0, 1))
         q = q.view(b, -1, *q.shape[-2:])
         length = addr.lengths
+        if window and tree is not False and self.rescue:
+            # Query all primary and alternate parents in one sliding-window
+            # call. Each row then merges its own key, never a sibling's.
+            n = q.shape[1]
+            ends = length - n + torch.cat((self.kv.offset[:8], tree + 1))
+            hist, lse = self.fa(
+                q.view(n, 1, 8, D),
+                cache[0],
+                cache[1],
+                None,
+                None,
+                ends,
+                None,
+                None,
+                None,
+                None,
+                addr.table.expand(n, -1).contiguous(),
+                None,
+                None,
+                1 / math.sqrt(D),
+                True,
+                WINDOW - 2,
+                0,
+                0.0,
+                False,
+                0,
+            )[:2]
+            return self.native.merge(q, k, v, hist.contiguous().view(1, n * 8, 1, D), lse, -1).reshape(n, -1)
         query = q
         if fold:
             assert causal and not window and b == 1 and q.shape[2] == 8
@@ -460,6 +489,7 @@ class Muse:
         seeds=None,
         draft_temperature=1.0,
         ratios=None,
+        rescue=False,
     ):
         b = len(pos)
         sampled = seeds is not None and self.d and not self.greedy
@@ -482,11 +512,11 @@ class Muse:
             )
         else:
             proposal = self.propose(anchor, pos, slots, limit, width) if self.d else anchor
-        tree = sampled and b == 1 and width == 8 and getattr(self, "tree", False)
+        tree = sampled and b == 1 and width == 8 and (rescue or getattr(self, "tree", False))
         inputs = proposal
         if tree:
-            if self.ranked:
-                leaves, parents = ranked_leaves(info)
+            if self.ranked or rescue:
+                leaves, parents = ranked_leaves(info, 4 if rescue else 8)
             else:
                 leaves = branch_tokens(info)
                 parents = self.kv.offset[:4].int()

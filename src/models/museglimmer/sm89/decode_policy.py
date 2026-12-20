@@ -32,6 +32,8 @@ def overlap_scores(matches, p, q, ratio, kept):
 
 
 class Policy:
+    in_tree = False
+
     def __init__(self, fixed=0, ranked=False):
         self.fixed = fixed
         self.ranked = ranked
@@ -110,7 +112,8 @@ class Policy:
             self.index = self.edge_index[0]
             scores = []
         self.history.append((width, count))
-        self.times[width].append(max(elapsed, 1.0e-9))
+        if not self.in_tree:
+            self.times[width].append(max(elapsed, 1.0e-9))
         row = self.totals[width]
         row[0] += 1
         row[1] += count
@@ -141,3 +144,64 @@ class Policy:
         for i, n in enumerate(self.temperatures):
             data[f"proposal_band{i}_windows"] = n
         return data
+
+
+class RescuePolicy(Policy):
+    """Keep long's sampler. Route only sustained low-throughput, low-overlap jobs."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_tree = False
+        self.recent = deque(maxlen=32)
+        self.entries = self.exits = self.first = self.cooldown = 0
+        self.tree_windows = self.tree_outputs = self.tree_hits = 0
+        self.tree_ms = 0.0
+        self.entry_speed = 0.0
+
+    def choose(self):
+        return 8 if self.in_tree else super().choose()
+
+    def observe(self, width, count, elapsed, scores, rescued=0):
+        super().observe(width, count, elapsed, scores, rescued)
+        if self.in_tree:
+            self.tree_windows += 1
+            self.tree_ms += elapsed * 1000
+            self.tree_outputs += count + rescued
+            self.tree_hits += rescued
+        if self.cooldown:
+            self.cooldown -= 1
+            return
+        # Count only reached draft positions. Full matches are right-censored.
+        self.recent.append((count + rescued, elapsed, min(3, count - 1), min(3, count, width - 1)))
+        if len(self.recent) < self.recent.maxlen or self.calls % 8:
+            return
+        tokens, seconds, kept, seen = map(sum, zip(*self.recent))
+        speed = tokens / max(seconds, 1e-9)
+        overlap = kept / seen
+        if not self.in_tree:
+            if speed >= 100 or overlap >= 0.755:
+                return
+            self.in_tree = True
+            self.entries += 1
+            self.first = self.first or self.calls + 1
+            self.entry_speed = speed
+        else:
+            if speed < 110 and overlap < 0.80 and speed >= self.entry_speed * 0.97:
+                return
+            self.in_tree = False
+            self.exits += 1
+            self.cooldown = 32
+        self.recent.clear()
+
+    def metrics(self):
+        return dict(
+            super().metrics(),
+            rescue_entries=self.entries,
+            rescue_exits=self.exits,
+            rescue_first=self.first,
+            rescue_windows=self.tree_windows,
+            rescue_ms=self.tree_ms,
+            rescue_outputs=self.tree_outputs,
+            branch_candidates=4 * self.tree_windows,
+            branch_hits=self.tree_hits,
+        )

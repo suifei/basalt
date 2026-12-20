@@ -10,7 +10,7 @@ from unittest.mock import patch
 import torch
 
 from check import Reference
-from decode_policy import FACTORS, SCALE, WIDTHS, Policy
+from decode_policy import FACTORS, SCALE, WIDTHS, Policy, RescuePolicy
 from model import Muse, branch_result, branch_tokens, commit_branch, ranked_leaves, verify_draw
 from pages import Address, PAGE, pages
 from scheduler import Job, Scheduler
@@ -197,6 +197,106 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(len(log), 2)
             self.assertEqual(log[-1]["pos1_reached"], a.policy.calls)
             self.assertFalse(any(type(v) is str for row in log for k, v in row.items() if k != "status"))
+
+
+class RescueTests(unittest.TestCase):
+    def test_fast_identical_and_gate_needs_both(self):
+        for count, seconds in [(5, 0.034), (2, 0.015), (4, 0.052)]:
+            plain = Policy()
+            p = RescuePolicy()
+            for _ in range(160):
+                w = plain.choose()
+                self.assertEqual((w, plain.factors()), (p.choose(), p.factors()))
+                for x in (plain, p):
+                    x.observe(w, min(w, count), seconds, [0, 0, 0, SCALE, 0])
+            self.assertEqual(p.entries, 0)
+
+    def test_slow_switch_and_recover(self):
+        p = RescuePolicy()
+        for _ in range(32):
+            p.observe(p.choose(), 2, 0.035, [])
+        self.assertTrue(p.in_tree)
+        self.assertEqual((p.choose(), p.first), (8, 33))
+        costs = list(p.times[8])
+        for i in range(32):
+            p.observe(8, 2, 0.036, [], i % 2)
+        self.assertTrue(p.in_tree)
+        for _ in range(32):
+            if not p.in_tree:
+                break
+            p.observe(8, 6, 0.036, [])
+        self.assertFalse(p.in_tree)
+        self.assertEqual(list(p.times[8]), costs)
+        self.assertEqual(p.tree_hits, 16)
+        self.assertEqual(p.exits, 1)
+        for _ in range(32):
+            p.observe(p.choose(), 2, 0.035, [])
+        self.assertFalse(p.in_tree)
+
+    def test_too_expensive_leaves_fall_back(self):
+        p = RescuePolicy()
+        for _ in range(32):
+            p.observe(p.choose(), 2, 0.034, [])
+        for _ in range(32):
+            p.observe(p.choose(), 2, 0.048, [])
+        self.assertFalse(p.in_tree)
+        self.assertEqual((p.entries, p.exits), (1, 1))
+
+    def test_primary_and_rescue_graph_separation(self):
+        class Fake:
+            device = "cpu"
+            kv = SimpleNamespace(slots=2, context=1048576)
+
+            def step(self, *args, **kw):
+                return kw.get("rescue", False), args[-1].shape
+
+        args = SimpleNamespace(
+            rescue_tree=True, calibrate_draft=True, adaptive=True, tune_kv=True, speculative="rejection"
+        )
+        runner = Runner(Fake(), True, args)
+        row = (0, 280000, 91, (1.0, 0.95, 64), 1.0)
+        for route in [False, True, False]:
+            self.assertEqual(runner.decode([row], 8, route), (route, (1, 5)))
+        with self.assertRaises(ValueError):
+            runner.decode([row, row], 8, True)
+        with self.assertRaises(ValueError):
+            runner.decode([row], 16, True)
+
+    def test_scheduler_metrics_and_no_metadata_tokens(self):
+        args = SimpleNamespace(
+            context=2048,
+            budget=5120,
+            slots=2,
+            chunk=64,
+            long_decode=True,
+            calibrate_draft=True,
+            adaptive=True,
+            rescue_tree=True,
+        )
+
+        def dispatch(cmd):
+            if cmd[0] == "prefill":
+                return 7
+            if cmd[0] != "decode":
+                return
+            width = cmd[2]
+            rescue = len(cmd) == 4 and cmd[3]
+            return [[2 + int(rescue), 11, 12, 13] + [22] * (width - 3) + ([1] if rescue else []) + [SCALE] * 5]
+
+        with patch.dict("os.environ", BASALT_PERF_LOG=""):
+            sched = Scheduler(args, dispatch)
+        a = Job([1, 2, 3], 89, (1.0, 0.95, 64), seed=5)
+        sched.submit(a)
+        with patch("scheduler.time.monotonic", side_effect=[i * 0.034 for i in range(3000)]):
+            for _ in range(60):
+                sched.tick()
+                if not sched.active:
+                    break
+        emitted = [v for msg in a.output.queue if isinstance(msg, list) for v in msg]
+        self.assertEqual(emitted, [7] + [11, 12] * 32 + [11, 12, 13] * 8)
+        self.assertEqual((a.branches, a.rescued), (32, 8))
+        self.assertEqual(a.policy.metrics()["rescue_windows"], 8)
+        self.assertEqual(a.policy.metrics()["branch_hits"], 8)
 
 
 class BranchTests(unittest.TestCase):

@@ -41,6 +41,7 @@ def main():
     p.add_argument("--tune-kv", action="store_true")
     p.add_argument("--draft-tree", action="store_true")
     p.add_argument("--adaptive-tree", action="store_true")
+    p.add_argument("--rescue-tree", action="store_true")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--run-gpu", action="store_true")
     args = p.parse_args()
@@ -58,6 +59,14 @@ def main():
         p.error("the branch experiment requires single-stream width 8")
     if args.adaptive_tree and (args.draft_tree or not args.calibrate_draft or not args.long_decode):
         p.error("adaptive tree requires long decode and calibrated drafts without a fixed tree")
+    if args.rescue_tree and (
+        args.verify_width
+        or args.adaptive_tree
+        or args.draft_tree
+        or not args.long_decode
+        or not args.calibrate_draft
+    ):
+        p.error("rescue tree requires calibrated long decode without fixed widths or other tree modes")
     args.greedy = False
     check_config(Path(args.model), False)
     check_config(Path(args.draft), True)
@@ -86,6 +95,7 @@ def main():
                 tune_kv=args.tune_kv,
                 draft_tree=args.draft_tree,
                 adaptive_tree=args.adaptive_tree,
+                rescue_tree=args.rescue_tree,
                 context=args.context,
                 kv_bytes_per_rank=cache.nbytes(),
                 gpu_requested=args.run_gpu,

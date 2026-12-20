@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from decode_policy import FACTORS, Policy
+from decode_policy import FACTORS, Policy, RescuePolicy
 from perf_log import PerformanceLog
 from pages import Pool, WINDOW, pages
 from weights import BLOCK
@@ -90,6 +90,7 @@ class Scheduler:
         self.adaptive = getattr(args, "adaptive", False)
         self.tree = getattr(args, "draft_tree", False)
         self.ranked = getattr(args, "adaptive_tree", False)
+        self.rescue = getattr(args, "rescue_tree", False)
         self.dynamic = getattr(args, "long_decode", False)
         self.fixed = getattr(args, "verify_width", 0)
         self.calibrate = getattr(args, "calibrate_draft", False)
@@ -284,17 +285,18 @@ class Scheduler:
             if single and self.dynamic:
                 job = batch[0]
                 if job.policy is None:
-                    job.policy = Policy(self.fixed, self.ranked)
+                    job.policy = RescuePolicy() if self.rescue else Policy(self.fixed, self.ranked)
                 policy = job.policy
                 width = policy.choose()
                 if self.calibrate:
                     rows[0] = (*rows[0], *policy.factors())
+            tree = single and self.rescue and policy.in_tree
             start = time.monotonic()
-            results = self.dispatch(("decode", rows, width))
+            results = self.dispatch(("decode", rows, width, True) if tree else ("decode", rows, width))
             elapsed = time.monotonic() - start
             for job, result in zip(batch, results, strict=True):
                 count = result[0]
-                leaves = (8 if self.ranked else 4 if self.tree else 0) if single and width == 8 else 0
+                leaves = (8 if self.ranked else 4 if self.tree or tree else 0) if single and width == 8 else 0
                 branch = int(leaves > 0)
                 extra = (len(FACTORS) * (3 if self.ranked else 1) if policy and self.calibrate else 0) + branch
                 if (policy and len(result) != 1 + width + extra) or not 1 <= count < len(result) - extra:
