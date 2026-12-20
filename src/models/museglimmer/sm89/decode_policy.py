@@ -19,17 +19,26 @@ def overlap_scores(matches, p, q, ratio, kept):
     """
     n = min(WIDTHS) - 1
     on_q = (matches[:, :n] * p[:, :n, :, None]).sum(-2)
-    alt = q[:, :n, :, None].pow(ratio[:, None, None, :])
+    per_edge = ratio.ndim == 3
+    power = ratio[:, :, None, :] if per_edge else ratio[:, None, None, :]
+    alt = q[:, :n, :, None].pow(power)
     alt = alt / alt.sum(-2, keepdim=True).clamp_min(1e-30)
     overlap = torch.minimum(on_q[..., None], alt).sum(-2)
     reached = torch.cat((torch.ones_like(kept[:, :1]), kept[:, : n - 1]), 1).int().cumprod(-1)
+    if per_edge:
+        return (overlap * reached[..., None] * SCALE).round().int().flatten(1)
     score = (overlap * reached[..., None]).sum(1) / reached.sum(1, keepdim=True)
     return (score * SCALE).round().int()
 
 
 class Policy:
-    def __init__(self, fixed=0):
+    def __init__(self, fixed=0, ranked=False):
         self.fixed = fixed
+        self.ranked = ranked
+        self.extra = deque(maxlen=64)
+        self.edge_scores = [[0.0] * len(FACTORS) for _ in range(3)]
+        self.edge_index = [FACTORS.index(1.0)] * 3
+        self.edge_counts = [0] * 3
         self.width = 8
         self.index = FACTORS.index(1.0)
         self.scores = [0.0] * len(FACTORS)
@@ -68,13 +77,38 @@ class Policy:
             w = i + 2
             if w in self.times:
                 times = sorted(self.times[w])
-                rate[w] = expected / times[len(times) // 2]
+                # Eight-wide tree windows include the measured cost of all leaves.
+                rescue = (sum(self.extra) + 1) / (len(self.extra) + 4) if self.ranked and w == 8 else 0
+                rate[w] = (expected + rescue) / times[len(times) // 2]
         best = max(rate, key=rate.get)
         if rate[best] > rate[self.width] * 1.02:
             self.width = best
         return self.width
 
-    def observe(self, width, count, elapsed, scores):
+    def factors(self):
+        if self.ranked:
+            return tuple(FACTORS[i] for i in self.edge_index)
+        return (FACTORS[self.index],)
+
+    def observe(self, width, count, elapsed, scores, rescued=0):
+        if self.ranked:
+            if width == 8:
+                self.extra.append(rescued)
+            # Ignore the proposal tail after a rejection. Estimate each
+            # reached edge's target overlap independently of the others.
+            assert len(scores) == 3 * len(FACTORS)
+            for edge in range(min(3, count)):
+                self.edge_counts[edge] += 1
+                n = self.edge_counts[edge]
+                avg = self.edge_scores[edge]
+                for i in range(len(FACTORS)):
+                    avg[i] += (scores[edge * len(FACTORS) + i] / SCALE - avg[i]) / min(40, n)
+                if n % 8 == 0:
+                    best = max(range(len(FACTORS)), key=avg.__getitem__)
+                    if avg[best] > avg[self.edge_index[edge]] + 0.003:
+                        self.edge_index[edge] = best
+            self.index = self.edge_index[0]
+            scores = []
         self.history.append((width, count))
         self.times[width].append(max(elapsed, 1.0e-9))
         row = self.totals[width]

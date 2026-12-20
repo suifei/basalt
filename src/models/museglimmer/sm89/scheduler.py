@@ -89,6 +89,7 @@ class Scheduler:
         self.context = args.context
         self.adaptive = getattr(args, "adaptive", False)
         self.tree = getattr(args, "draft_tree", False)
+        self.ranked = getattr(args, "adaptive_tree", False)
         self.dynamic = getattr(args, "long_decode", False)
         self.fixed = getattr(args, "verify_width", 0)
         self.calibrate = getattr(args, "calibrate_draft", False)
@@ -283,32 +284,33 @@ class Scheduler:
             if single and self.dynamic:
                 job = batch[0]
                 if job.policy is None:
-                    job.policy = Policy(self.fixed)
+                    job.policy = Policy(self.fixed, self.ranked)
                 policy = job.policy
                 width = policy.choose()
                 if self.calibrate:
-                    rows[0] = (*rows[0], FACTORS[policy.index])
+                    rows[0] = (*rows[0], *policy.factors())
             start = time.monotonic()
             results = self.dispatch(("decode", rows, width))
             elapsed = time.monotonic() - start
             for job, result in zip(batch, results, strict=True):
                 count = result[0]
-                branch = int(single and self.tree)
-                extra = (len(FACTORS) if policy and self.calibrate else 0) + branch
+                leaves = (8 if self.ranked else 4 if self.tree else 0) if single and width == 8 else 0
+                branch = int(leaves > 0)
+                extra = (len(FACTORS) * (3 if self.ranked else 1) if policy and self.calibrate else 0) + branch
                 if (policy and len(result) != 1 + width + extra) or not 1 <= count < len(result) - extra:
                     raise RuntimeError("invalid verification count")
                 if policy:
                     hit = result[width + 1] if branch else 0
                     if hit not in (0, 1) or hit >= count:
                         raise RuntimeError("invalid branch count")
-                    job.branches += branch * 4
+                    job.branches += leaves
                     job.rescued += hit
-                    policy.observe(width, count - hit, elapsed, result[width + 1 + branch :])
+                    policy.observe(width, count - hit, elapsed, result[width + 1 + branch :], hit)
                     result = result[: width + 1]
                 job.windows += 1
                 job.batch_sum += len(batch)
                 job.short_windows += int(width < BLOCK)
-                job.verified += len(result) - 2 + 4 * branch
+                job.verified += len(result) - 2 + leaves
                 job.accepted += count - 1
                 job.recent.append(count - 1)
                 self.emit(job, result[1 : 1 + count])

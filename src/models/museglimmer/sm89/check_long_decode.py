@@ -11,7 +11,7 @@ import torch
 
 from check import Reference
 from decode_policy import FACTORS, SCALE, WIDTHS, Policy
-from model import Muse, branch_result, branch_tokens, commit_branch, verify_draw
+from model import Muse, branch_result, branch_tokens, commit_branch, ranked_leaves, verify_draw
 from pages import Address, PAGE, pages
 from scheduler import Job, Scheduler
 from worker import Runner
@@ -200,6 +200,61 @@ class ControlTests(unittest.TestCase):
 
 
 class BranchTests(unittest.TestCase):
+    def test_ranked_edges_and_rescue(self):
+        ids = torch.arange(16, dtype=torch.int32)[None, None, :].expand(1, 7, 16)
+        proposal = ids[:, :, 0]
+        q = torch.zeros((1, 7, 16))
+        q[:, :, 0] = 1
+        q[0, 2, 0] = 0.2
+        q[0, 2, 1:9] = 0.1
+        leaves, parents = ranked_leaves((proposal, ids, q, None))
+        self.assertEqual(sorted(leaves.tolist()), list(range(1, 9)))
+        self.assertEqual(parents.tolist(), [2] * 8)
+        for j in range(8):
+            row = torch.tensor([[3, 0, 0, leaves[j].item(), 9, 9, 9, 9, 9]], dtype=torch.int32)
+            hit, edge = branch_result(
+                row,
+                leaves,
+                torch.arange(20, 28, dtype=torch.int32)[:, None],
+                torch.ones(8, 1),
+                torch.zeros(1, 8, 2),
+                parents,
+            )
+            self.assertEqual((row[0, 0].item(), row[0, 4].item(), hit.item(), edge.item()), (4, 20 + j, 1, j))
+            kv = SimpleNamespace(
+                **{k: torch.arange(16).reshape(1, 1, 1, 16, 1, 1) for k in ("full", "local", "draft")}
+            )
+            commit_branch(kv, torch.arange(16), torch.arange(16), row, hit, edge)
+            self.assertTrue(all(arr.flatten()[3] == 8 + j for arr in vars(kv).values()))
+
+    def test_three_temperatures_and_cost(self):
+        policy = Policy(ranked=True)
+        scores = [SCALE, 0, 0, 0, 0, 0, 0, 0, 0, SCALE, 0, SCALE, 0, 0, 0]
+        for _ in range(16):
+            policy.observe(8, 1, 0.033, scores, 0)
+        self.assertEqual(policy.factors(), (FACTORS[0], 1.0, 1.0))
+        for _ in range(8):
+            policy.observe(8, 3, 0.033, scores, 1)
+        self.assertEqual(policy.factors(), (FACTORS[0], FACTORS[4], FACTORS[1]))
+        for rescue, expected in ((0, 4), (1, 8)):
+            p = Policy(ranked=True)
+            for _ in range(40):
+                for w in WIDTHS:
+                    p.observe(w, 1, 0.031 if w == 4 else 0.036, scores, rescue if w == 8 else 0)
+            self.assertEqual(p.choose(), 16)
+            for w in WIDTHS:
+                p.observe(w, 1, 0.031 if w == 4 else 0.036, scores, rescue if w == 8 else 0)
+            self.assertEqual(p.choose(), expected)
+
+    def test_per_edge_calibration_preserves_target(self):
+        ids = torch.arange(3).expand(1, 4, 3)
+        p = torch.tensor([0.2, 0.3, 0.5]).expand(1, 4, 3)
+        q = torch.tensor([0.2, 0.3, 0.5]).expand(1, 3, 3)
+        args = (torch.tensor([[2, 0, 1]]), ids[:, :3], q, torch.zeros(1, 4, 2), ids, p)
+        target, scores = verify_draw(*args, torch.ones(1, 3, 5))
+        torch.testing.assert_close(target, verify_draw(*args))
+        self.assertEqual(scores.tolist(), [[SCALE] * 15])
+
     def test_alternate_excludes_primary(self):
         ids = torch.tensor([[[3, 5, 2]] * 7])
         scores = torch.tensor([[[0.7, 0.2, 0.1]] * 7])
@@ -213,7 +268,7 @@ class BranchTests(unittest.TestCase):
             for match in (False, True):
                 row = torch.tensor([[depth, 11, 12, 13, 14, 15, 16, 17, 18]], dtype=torch.int32)
                 original = row.clone()
-                hit = branch_result(
+                hit, edge = branch_result(
                     row, leaves if match else leaves + 40, alt, torch.ones(4, 1), torch.zeros(1, 8, 2)
                 )
                 expected = int(match and depth <= 4)
@@ -226,7 +281,7 @@ class BranchTests(unittest.TestCase):
                 full = torch.arange(15, 3, -1)
                 local = torch.arange(12).roll(5)
                 kv = SimpleNamespace(**{k: cells.clone() for k in ("full", "local", "draft")})
-                commit_branch(kv, full, local, row, hit)
+                commit_branch(kv, full, local, row, hit, edge)
                 for name, storage in vars(kv).items():
                     indices = full if name == "full" else local
                     ref = cells.clone().flatten(2, 3)

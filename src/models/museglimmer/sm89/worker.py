@@ -26,6 +26,7 @@ class Runner:
         self.adaptive = getattr(args, "adaptive", False)
         self.long_decode = getattr(args, "long_decode", False)
         self.tune_kv = getattr(args, "tune_kv", False)
+        self.ranked = getattr(args, "adaptive_tree", False)
         self.grid = torch.tensor(FACTORS, device=self.dev) if getattr(args, "calibrate_draft", False) else None
         self.draws, self.seeds = None, None
         if getattr(args, "speculative", "match") == "rejection":
@@ -38,9 +39,14 @@ class Runner:
         seeds = None if self.seeds is None else self.seeds.index_select(0, slot)
         temperature, ratios = self.draft_temperature, None
         if self.grid is not None and len(buf) == 1:
-            factor = buf[:, 6]
-            ratios = factor[:, None] / self.grid
-            temperature = factor * temperature
+            if self.ranked:
+                factors = buf[:, 6:9]
+                ratios = factors[:, :, None] / self.grid
+                temperature = factors * self.draft_temperature
+            else:
+                factor = buf[:, 6]
+                ratios = factor[:, None] / self.grid
+                temperature = factor * temperature
         return self.model.step(
             anchor, pos, slot, limit, buf[:, 3:6], self.draws, width, seeds, temperature, ratios
         )
@@ -136,7 +142,7 @@ class Runner:
             if self.adaptive:
                 shapes.extend((1, limit, w) for w in (WIDTHS[:-1] if self.long_decode else (8,)))
         for b, limit, width in shapes:
-            extra = [1.0] if b == 1 and self.grid is not None else []
+            extra = [1.0] * (3 if self.ranked else 1) if b == 1 and self.grid is not None else []
             pos = int((limit, width) in m.kv_plans and b == 1)
             buf = torch.tensor([(i, pos, 1, 1.0, 0.95, 64.0, *extra) for i in range(b)], device=self.dev)
             for _ in range(3):
@@ -289,26 +295,29 @@ def check_tree(m):
     def normal(*dims):
         return torch.randn(*dims, dtype=BF, device=device, generator=gen)
 
-    q = normal(1, 12, 8, 128) * 3.87
-    k, v = normal(1, 12, 1, 128), normal(1, 12, 1, 128)
+    edges = [0, 2, 0, 4, 1, 3, 6, 1] if m.ranked else [0, 1, 2, 3]
+    parents = torch.tensor(edges, device=device, dtype=torch.int32)
+    size = 8 + len(edges)
+    q = normal(1, size, 8, 128) * 3.87
+    k, v = normal(1, size, 1, 128), normal(1, size, 1, 128)
     table = torch.randperm(18, device=device, dtype=torch.int32, generator=gen)[None]
     base = normal(2, 18, PAGE, 1, 128)
     for offset in (1, 255, 3069):
-        loc = torch.arange(offset, offset + 12, device=device)
+        loc = torch.arange(offset, offset + size, device=device)
         rows = table[0].index_select(0, loc // PAGE).long() * PAGE + loc % PAGE
 
         def addr(n):
             return Address(rows[:n], torch.tensor([offset + n], device=device, dtype=torch.int32), table)
 
         for local, plan in ((True, 0), (False, 0), (False, 64), (False, 128)):
-            got = m.attend(q, k, v, base.clone(), addr(12), local, True, plan, True).float()
+            got = m.attend(q, k, v, base.clone(), addr(size), local, True, plan, parents).float()
             ref = m.attend(q[:, :8], k[:, :8], v[:, :8], base.clone(), addr(8), local, True)
             torch.testing.assert_close(got[:8], ref.float(), rtol=0.025, atol=0.006)
-            for i in range(4):
-                seq = [*range(i + 1), 8 + i]
-                ref = m.attend(q[:, seq], k[:, seq], v[:, seq], base.clone(), addr(i + 2), local, True)
+            for i, edge in enumerate(edges):
+                seq = [*range(edge + 1), 8 + i]
+                ref = m.attend(q[:, seq], k[:, seq], v[:, seq], base.clone(), addr(edge + 2), local, True)
                 torch.testing.assert_close(got[8 + i], ref[-1].float(), rtol=0.025, atol=0.006)
-    print("tree: paged, local, folded and four leaf replays passed", m.rank, flush=True)
+    print("tree: paged, local, folded and leaf replays passed", len(edges), m.rank, flush=True)
 
 
 def validate(model, oracle):

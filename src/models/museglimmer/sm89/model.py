@@ -136,25 +136,36 @@ def branch_tokens(info):
     return ids[:, :4].gather(-1, other).flatten()
 
 
-def branch_result(result, leaves, ids, p, uniforms):
-    # If the correction IS the alternate leaf, its conditional distribution
-    # is available. Draw one bonus with the unused final independent uniform.
+def ranked_leaves(info):
+    # Prioritize plausible alternatives on likely-to-be-reached, uncertain edges.
+    # Several siblings may share one parent. The primary draw is never resampled.
+    proposal, ids, q, _ = info
+    chosen = ids[0] == proposal[0, :, None]
+    depth = torch.arange(len(q[0]), device=q.device)
+    priority = (q[0] * (0.73**depth)[:, None]).masked_fill(chosen, -1)
+    pick = priority.flatten().topk(8).indices
+    return ids.flatten().index_select(0, pick), (pick // ids.size(2)).int()
+
+
+def branch_result(result, leaves, ids, p, uniforms, parents=None):
+    # A hit permits one independent bonus from the leaf's own conditional draw.
     count = result[:, 0].long()
-    edge = (count - 1).clamp_max(3)
-    hit = (count <= 4) & (leaves.index_select(0, edge) == result[0].index_select(0, count))
+    if parents is None:
+        parents = torch.arange(len(leaves), device=leaves.device, dtype=torch.int32)
+    matches = (parents == count - 1) & (leaves == result[0].index_select(0, count))
+    hit, edge = matches.int().max(0, keepdim=True)
     which = inverse_cdf(p.index_select(0, edge), uniforms[:, -1, 1:])
     bonus = ids.index_select(0, edge).gather(-1, which).flatten()
     dest = (count + 1).clamp_max(result.size(1) - 1)
-    result[0].scatter_(0, dest, torch.where(hit, bonus, result[0].index_select(0, dest)))
-    result[:, 0].add_(hit.int())
-    return hit.int().view(1, 1)
+    result[0].scatter_(0, dest, torch.where(hit.bool(), bonus, result[0].index_select(0, dest)))
+    result[:, 0].add_(hit)
+    return hit.view(1, 1), edge.int().view(1, 1)
 
 
-def commit_branch(kv, full, local, result, hit):
-    # One device-side gather per cache. All four ranks select the same leaf.
-    idx = (result[:, 0].long() - hit.flatten() - 1).clamp(0, 3)
-    dst = idx + 1
-    src = torch.where(hit.flatten().bool(), idx + 8, dst)
+def commit_branch(kv, full, local, result, hit, edge):
+    # The correction now precedes the bonus. Skip the physical move on a miss.
+    dst = (result[:, 0].long() - 1).clamp(1, 7)
+    src = torch.where(hit.flatten().bool(), edge.flatten().long() + 8, dst)
     for cache, rows in ((kv.full, full), (kv.local, local), (kv.draft, local)):
         cells = cache.flatten(2, 3)
         cells.index_copy_(2, rows.index_select(0, dst), cells.index_select(2, rows.index_select(0, src)))
@@ -173,7 +184,8 @@ class Muse:
 
     def setup(self, args):
         self.kv_plans = {}
-        self.tree = getattr(args, "draft_tree", False)
+        self.ranked = getattr(args, "adaptive_tree", False)
+        self.tree = getattr(args, "draft_tree", False) or self.ranked
         self.ipc, self.ipc_sizes = None, ()
         self.varlen = None
         self.linear = F.linear
@@ -232,15 +244,18 @@ class Muse:
         )
         if fold:
             out = (
-                self.native.merge(q, k, v, *result[:2], 8) if tree else self.native.merge(q, k, v, *result[:2])
+                self.native.merge(q, k, v, *result[:2], 8, tree)
+                if tree is not False
+                else self.native.merge(q, k, v, *result[:2])
             )
         else:
             out = result[0]
-            if tree:
+            if tree is not False:
                 # Each alternative uses its own prefix length. The FA2 read
                 # stops at its parent. Merge self separately without siblings.
-                ends = addr.lengths - 12 + self.kv.offset[1:5]
-                leaf = q[:, 8:].view(4, 1, 8, D)
+                n = len(tree)
+                ends = addr.lengths - (8 + n) + tree + 1
+                leaf = q[:, 8:].view(n, 1, 8, D)
                 hist, lse = self.fa(
                     leaf,
                     cache[0],
@@ -252,7 +267,7 @@ class Muse:
                     None,
                     None,
                     None,
-                    addr.table.expand(4, -1).contiguous(),
+                    addr.table.expand(n, -1).contiguous(),
                     None,
                     None,
                     1 / math.sqrt(D),
@@ -265,7 +280,7 @@ class Muse:
                 )[:2]
                 out[:, 8:].copy_(
                     self.native.merge(
-                        q[:, 8:], k[:, 8:], v[:, 8:], hist.contiguous().view(1, 32, 1, D), lse, -1
+                        q[:, 8:], k[:, 8:], v[:, 8:], hist.contiguous().view(1, n * 8, 1, D), lse, -1
                     )
                 )
         return out.reshape(b * q.shape[1], -1)
@@ -367,8 +382,8 @@ class Muse:
         loc, full_addr, local_addr = self.kv.address(
             slots, pos, tokens.numel() // len(pos), limit or self.capacity
         )
-        if tree:
-            loc = torch.cat((loc[:8], loc[1:5]))
+        if tree is not False:
+            loc = torch.cat((loc[:8], loc.index_select(0, tree + 1)))
         cs = self.rope.index_select(0, loc)
         x = F.rms_norm(F.embedding(tokens.flatten(), m.emb).float(), (H,), eps=1e-5)
         if vision is not None:
@@ -421,6 +436,13 @@ class Muse:
         scores, ids = top_candidates(F.linear(hidden, self.m.head), self.rank, 16)
         sel = F.linear(hidden, d.sel).float()
         if draw is not None:
+            if len(draw) == 4:
+                # Rescale both terms of the selector score. Draw and verify
+                # with the same post-scaling q, leaving all target logits intact.
+                scale = draw[3].view(3, 1)
+                scores[:3].mul_(scale)
+                sel[:3].mul_(scale)
+                draw = draw[:3]
             guesses, qids, q, uniforms = self.native.shortlist(scores, ids, sel, d, anchor, draw)
             return torch.cat((anchor[:, None], guesses), 1).flatten(), (guesses, qids, q, uniforms)
         guesses = self.native.shortlist(scores, ids, sel, d, anchor)
@@ -444,20 +466,40 @@ class Muse:
         if ratios is not None and not sampled:
             raise ValueError("calibration requires a sampled proposal")
         if sampled:
-            temperature = (settings[:, 0] * draft_temperature).contiguous()
-            proposal, info = self.propose(anchor, pos, slots, limit, width, (seeds, pos, temperature))
+            if getattr(self, "ranked", False) and b == 1 and ratios is not None:
+                temperature = (settings[:, 0] * draft_temperature[:, 2]).contiguous()
+                scale = draft_temperature[:, 2:] / draft_temperature
+            else:
+                temperature = (settings[:, 0] * draft_temperature).contiguous()
+                scale = None
+            proposal, info = self.propose(
+                anchor,
+                pos,
+                slots,
+                limit,
+                width,
+                (seeds, pos, temperature) if scale is None else (seeds, pos, temperature, scale),
+            )
         else:
             proposal = self.propose(anchor, pos, slots, limit, width) if self.d else anchor
         tree = sampled and b == 1 and width == 8 and getattr(self, "tree", False)
         inputs = proposal
         if tree:
-            leaves = branch_tokens(info)
+            if self.ranked:
+                leaves, parents = ranked_leaves(info)
+            else:
+                leaves = branch_tokens(info)
+                parents = self.kv.offset[:4].int()
+            # Ties in a top-k must resolve identically across ranks.
+            paths = torch.stack((leaves, parents))
+            dist.broadcast(paths, src=0)
+            leaves, parents = paths.unbind(0)
             inputs = torch.cat((proposal, leaves))
         if settings is not None:
             settings = settings.repeat_interleave(len(inputs) // b, dim=0)
         fold = self.kv_plans.get((limit, len(inputs)), 0) if b == 1 and self.d else 0
         if tree:
-            candidates = self.forward(inputs, pos, len(inputs), slots, limit, fold=fold, tree=True)
+            candidates = self.forward(inputs, pos, len(inputs), slots, limit, fold=fold, tree=parents)
         else:
             candidates = self.forward(inputs, pos, len(inputs), slots, limit, fold=fold)
         if sampled:
@@ -476,11 +518,12 @@ class Muse:
             target = self.sample(candidates, settings)
         result = accepted_window(proposal.view(b, -1), target.view(b, -1))
         if tree:
-            hit = branch_result(result, leaves, ids[width:], probs[width:], info[3])
-            result = torch.cat((result, hit), 1)
-            dist.broadcast(result, src=0)
+            hit, edge = branch_result(result, leaves, ids[width:], probs[width:], info[3], parents)
+            packet = torch.cat((result, hit, edge), 1)
+            dist.broadcast(packet, src=0)
             _, full, local = self.kv.address(slots, pos, len(inputs), limit)
-            commit_branch(self.kv, full.rows, local.rows, result, result[:, -1:])
+            commit_branch(self.kv, full.rows, local.rows, packet, packet[:, -2:-1], packet[:, -1:])
+            result = packet[:, :-1]
         if ratios is not None:
             result = torch.cat((result, diagnostics), 1)
         return result.flatten() if slots is None else result

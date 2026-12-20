@@ -45,7 +45,7 @@ __global__ void prepare(const B* __restrict__ fused, const float* __restrict__ c
 // One warp per (position, Q head). Merge the noncausal shared prefix
 // with this row's causal suffix. The prefix logsumexp is in natural units.
 __global__ void merge_tail(const B* q, const B* k, const B* v, const B* history,
-                           const float* lse, B* dst, int branch) {
+                           const float* lse, B* dst, const int* parents, int branch) {
     const int r = blockIdx.x, lane = threadIdx.x;
     const int end = r / 8;
     float x[4], y[4], z = 1.f, m = lse[r];
@@ -56,8 +56,9 @@ __global__ void merge_tail(const B* q, const B* k, const B* v, const B* history,
         y[i] = __bfloat162float(history[u]);
     }
     // Each leaf sees its ancestors and itself. A negative branch merges only self.
+    const int parent = (branch > 0 && end >= branch) ? parents[end - branch] : end;
     for (int t = branch < 0 ? end : 0; t <= end; ++t) {
-        if (branch > 0 && end >= branch && t > end - branch && t != end) continue;
+        if (t > parent && t != end) continue;
         float score = 0.f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -94,10 +95,10 @@ __global__ void gate(const B* fused, const B* attn, B* y, int n) {
 }
 } // namespace
 
-extern "C" int sm89_merge_branch(const B* q, const B* k, const B* v, const B* history, const float* lse,
-                           B* dst, int n, int branch, cudaStream_t st) {
-    if (n < 1 || n > 16) return cudaErrorInvalidValue;
-    merge_tail<<<n * 8, 32, 0, st>>>(q, k, v, history, lse, dst, branch);
+extern "C" int sm89_merge_paths(const B* q, const B* k, const B* v, const B* history, const float* lse,
+                           B* dst, const int* parents, int n, int branch, cudaStream_t st) {
+    if (n < 1 || n > 16 || (branch > 0 && !parents)) return cudaErrorInvalidValue;
+    merge_tail<<<n * 8, 32, 0, st>>>(q, k, v, history, lse, dst, parents, branch);
     return cudaGetLastError();
 }
 
