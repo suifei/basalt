@@ -94,7 +94,7 @@ __global__ void gate(const B* fused, const B* attn, B* y, int n) {
 }
 } // namespace
 
-extern "C" int sm89_merge(const B* q, const B* k, const B* v, const B* history, const float* lse,
+extern "C" int sm89_merge_branch(const B* q, const B* k, const B* v, const B* history, const float* lse,
                            B* dst, int n, int branch, cudaStream_t st) {
     if (n < 1 || n > 16) return cudaErrorInvalidValue;
     merge_tail<<<n * 8, 32, 0, st>>>(q, k, v, history, lse, dst, branch);

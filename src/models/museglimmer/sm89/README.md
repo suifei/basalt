@@ -240,7 +240,8 @@ be evicted. Multi-turn hit rates depend on the actual shared tokens and the
 generation length. Long generations and media can still preclude reuse.
 
 For a separate single-stream experiment, add `--verify-width 8 --draft-tree`.
-This fixes the width. The primary path has seven guesses plus an anchor. Each
+Rebuild the shared library for the branch-aware merge ABI. Mixing a stale
+library with this binding fails at startup. The fixed-width primary path has seven guesses plus an anchor. Each
 of the first four edges gets one alternative. An alternate matching a sampled
 rejection correction allows one more target draw. The four ranks repair the
 selected KV row before the next window. Startup checks each leaf against an

@@ -28,7 +28,7 @@ class Kernels:
         lib = self.lib = ct.CDLL(str(Path(library).resolve()))
         for name, nptr, nint in (
             ("qkv", 5, 1),
-            ("merge", 6, 2),
+            ("merge_branch", 6, 2),
             ("gate", 3, 1),
             ("residual", 5, 1),
             ("cap", 2, 2),
@@ -65,7 +65,7 @@ class Kernels:
         assert history.shape == (1, n * 8, 1, 128) and lse.numel() == n * 8 and lse.dtype == torch.float32
         assert all(x.dtype == BF and x.is_contiguous() for x in (q, k, v, history))
         out = torch.empty_like(q)
-        self._call(self.lib.sm89_merge, (q, k, v, history, lse.contiguous(), out), n, branch)
+        self._call(self.lib.sm89_merge_branch, (q, k, v, history, lse.contiguous(), out), n, branch)
         return out
 
     def gate(self, fused, attn=None):
