@@ -1,4 +1,4 @@
-"""Local Muse media processing. Keep vision weights off the four TP workers."""
+"""Local Muse media processing. CPU input validation, single-owner projection."""
 
 import io
 import json
@@ -54,6 +54,7 @@ def video(raw):
 
 
 def tower(folder):
+    folder = Path(folder)
     from transformers import AutoConfig
     from transformers.models.muse_glimmer.modeling_muse_glimmer import (
         MuseGlimmerVisionModel,
@@ -84,7 +85,8 @@ def tower(folder):
 
 
 class Media:
-    def __init__(self, folder, allowed):
+    def __init__(self, folder, allowed, deferred=False):
+        self.deferred = deferred
         from transformers import AutoProcessor
 
         self.folder = Path(folder)
@@ -120,10 +122,7 @@ class Media:
         if inputs is None:
             return None
         with self.lock:
-            if self.net is None:
-                self.net = tower(self.folder)
-            net = self.net
-            indices, features = [], []
+            locations, parts = [], []
             for kind, token, field in (
                 ("image", self.processor.image_token_id, "pixel_values"),
                 ("video", self.processor.video_token_id, "pixel_values_videos"),
@@ -131,12 +130,63 @@ class Media:
                 if field not in inputs:
                     continue
                 grid = inputs[kind + "_grid_thw"]
-                v = net.vision_tower(pixel_values=inputs[field].to(BF), grid_thw=grid)
-                emb = net.perception_emb_norm(net.vision_projection(net.vision_adapter(v.last_hidden_state)))
+                rows = int(grid.prod(-1).sum()) // self.processor.image_processor.merge_size**2
                 idx = (torch.as_tensor(ids) == token).nonzero().flatten()
-                if emb.shape != (len(idx), H) or not torch.isfinite(emb).all():
-                    raise ValueError("invalid media embedding or placeholder count")
-                indices.append(idx)
-                features.append(emb.to(BF))
-            order = torch.cat(indices).argsort()
-            return torch.cat(indices)[order], torch.cat(features)[order].contiguous()
+                if rows != len(idx) or not rows:
+                    raise ValueError("invalid placeholder count")
+                locations.append(idx)
+                parts.append((inputs[field].to(BF).contiguous(), grid))
+            indices, order = torch.cat(locations).sort()
+            if self.deferred:
+                return indices, (parts, order)
+            if self.net is None:
+                self.net = tower(self.folder)
+            return indices, project(self.net, (parts, order), "cpu")
+
+
+def project(net, payload, device):
+    """Run the tower, adapter, projection and normalization on the same device."""
+    parts, order = payload
+    features = []
+    for pixels, grid in parts:
+        v = net.vision_tower(pixel_values=pixels.to(device), grid_thw=grid.to(device))
+        emb = net.perception_emb_norm(net.vision_projection(net.vision_adapter(v.last_hidden_state)))
+        features.append(emb.to(BF))
+    joined = torch.cat(features, 0)
+    if joined.shape != (len(order), H) or not torch.isfinite(joined).all():
+        raise ValueError("invalid media embedding")
+    return joined.index_select(0, order.to(device)).contiguous()
+
+
+class DeviceVision:
+    """Rank zero owns the tower. Only projected BF16 rows cross the TP group."""
+
+    def __init__(self, folder, rank, device):
+        self.rank, self.device = rank, device
+        self.saved = {}
+        self.net = tower(folder).to(device) if rank == 0 else None
+
+    def forget(self, slot):
+        self.saved.pop(slot, None)
+
+    def chunk(self, slot, packet):
+        import torch.distributed as dist
+
+        offsets, start, total, payload = packet
+        stop = start + len(offsets)
+        if self.rank == 0:
+            if start == 0:
+                features = project(self.net, payload, self.device)
+                if stop < total:
+                    # Bound retained device storage across concurrent long-media requests.
+                    held = sum(v.nbytes for v in self.saved.values() if v.is_cuda)
+                    self.saved[slot] = features if held + features.nbytes <= (512 << 20) else features.cpu()
+            else:
+                features = self.saved[slot]
+            chunk = features[start:stop].to(self.device)
+            if stop == total:
+                self.forget(slot)
+        else:
+            chunk = torch.empty((len(offsets), H), dtype=BF, device=self.device)
+        dist.broadcast(chunk, src=0)
+        return torch.tensor(offsets, device=self.device), chunk

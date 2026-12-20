@@ -1,6 +1,7 @@
 """One TP group, one scheduler, a bounded FIFO and a request-local reply queue."""
 
 import queue
+import secrets
 import threading
 import time
 from collections import deque
@@ -30,6 +31,18 @@ class Job:
     first: float = 0.0
     start: float = 0.0
     anchor: int = -1
+    windows: int = 0
+    accepted: int = 0
+    verified: int = 0
+    short_windows: int = 0
+    media_ms: float = 0.0
+    recent: deque = field(default_factory=lambda: deque(maxlen=8))
+
+    def verification_width(self):
+        # Avoid verifying a long tail of low-yield guesses. Probe periodically.
+        if len(self.recent) == 8 and sum(self.recent) < 24 and self.windows % 16 != 0:
+            return 8
+        return BLOCK
 
     def send(self, payload):
         try:
@@ -44,6 +57,7 @@ class Scheduler:
         self.dispatch = dispatch
         self.chunk = args.chunk
         self.context = args.context
+        self.adaptive = getattr(args, "adaptive", False)
         self.pending = queue.Queue(64)
         self.active, self.cached = {}, {}
         self.reading = deque()
@@ -56,6 +70,8 @@ class Scheduler:
             raise ValueError("request exceeds context")
         if self.closed.is_set():
             raise RuntimeError("worker unavailable")
+        if job.seed is None:
+            job.seed = secrets.randbits(63)
         self.pending.put_nowait(job)
 
     def reserve(self, job):
@@ -104,6 +120,8 @@ class Scheduler:
 
     def finish(self, job, reason):
         del self.active[job.slot]
+        if reason == "cancel" and job.media is not None and isinstance(job.media[1], tuple):
+            self.dispatch(("forget", job.slot))
         if reason != "cancel" and job.media is None and job.generated + BLOCK <= self.chunk:
             self.cached[job.slot] = (job.salt, job.ids)
         else:
@@ -117,6 +135,13 @@ class Scheduler:
                     reused=job.reused,
                     timings=dict(
                         prompt_n=len(job.ids) - job.reused,
+                        verification_windows=job.windows,
+                        short_windows=job.short_windows,
+                        draft_accepted=job.accepted,
+                        draft_verified=job.verified,
+                        draft_acceptance=job.accepted / max(1, job.verified),
+                        tokens_per_window=(job.generated - 1) / max(1, job.windows),
+                        vision_ms=job.media_ms,
                         predicted_n=job.generated,
                         queue_ms=1000 * (job.start - job.created),
                         prompt_ms=1000 * (job.first - job.start),
@@ -158,10 +183,11 @@ class Scheduler:
                 idx, emb = job.media
                 a, b = torch.searchsorted(idx, idx.new_tensor([off, end])).tolist()
                 if b > a:
-                    vision = (
-                        (idx[a:b] - off).tolist(),
-                        emb[a:b].contiguous().view(-1).view(torch.uint8).numpy().tobytes(),
-                    )
+                    offsets = (idx[a:b] - off).tolist()
+                    if isinstance(emb, tuple):
+                        vision = (offsets, a, len(idx), emb if not a else None)
+                    else:
+                        vision = (offsets, emb[a:b].contiguous().view(-1).view(torch.uint8).numpy().tobytes())
             keep = max(0, end - max(off, n - WINDOW))
             result = self.dispatch(
                 (
@@ -177,6 +203,9 @@ class Scheduler:
                     vision,
                 )
             )
+            if isinstance(result, tuple):
+                result, elapsed = result
+                job.media_ms += elapsed
             job.offset = end
             if end == n:
                 self.emit(job, [result])
@@ -185,11 +214,17 @@ class Scheduler:
             break
         if batch:
             rows = [(j.slot, len(j.ids) + j.generated - 1, j.anchor, j.sampling) for j in batch]
-            results = self.dispatch(("decode", rows))
+            width = batch[0].verification_width() if self.adaptive and len(batch) == 1 else BLOCK
+            results = self.dispatch(("decode", rows, width))
             for job, result in zip(batch, results, strict=True):
                 count = result[0]
                 if not 1 <= count < len(result):
                     raise RuntimeError("invalid verification count")
+                job.windows += 1
+                job.short_windows += int(width < BLOCK)
+                job.verified += len(result) - 2
+                job.accepted += count - 1
+                job.recent.append(count - 1)
                 self.emit(job, result[1 : 1 + count])
 
     def loop(self):

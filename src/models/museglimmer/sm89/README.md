@@ -6,7 +6,7 @@ do not measure this paged, multi-request server. Do not promote from CPU checks 
 
 The backend reads BF16 safetensors directly. A four-way column split combines Q, gate, K and V in
 one projection. Each rank holds eight queries and one KV head, with ranks 0/1 and 2/3 sharing logical
-KV heads. A row split reduces the output and down projections over NCCL. Local attention uses a
+KV heads. Row-parallel output and down projections use tuned PCIe IPC or NCCL reductions. Local attention uses a
 2,048-position mask. Global layers use 256-position pages. Local layers and the five assistant
 layers use rotating page tables. Absolute RoPE positions never wrap. Reserve the request's input,
 output limit and one 16-token verification block before admitting it.
@@ -15,8 +15,10 @@ The code uses Basalt's Muse residual plus norm and logits softcap kernels, the D
 and its multi-slot walk. SM89 kernels fuse query/key normalization with rotation and fuse the projection
 gates. PyTorch drives BF16 GEMMs and collectives. Attention uses only the external FlashAttention 2
 CUDA operator from the installed vLLM wheel. No vLLM model worker or service is started.
-The optional BF16 assistant proposes 15 tokens per anchor. Verification uses a linear path, including
-the first mismatch or a bonus token on full agreement. The target samples each conditional independently.
+The BF16 assistant processes a 16-token masked block. The server verifies a prefix of 7 or 15 guesses
+per anchor. It draws from the selector distribution, accepts with min(1,p/q) and on rejection
+samples from normalized positive (p-q). A full match adds one target draw. The standalone benchmark
+keeps the earlier independent-match verifier. Seeds and token counters are local to each request.
 Draft shards exchange 16 (score, id) pairs per prediction. Exact ties at the shortlist boundary
 can change the draft. The final tokens always come from the verified target. During prefill only
 the last 2,048 target states need the assistant projections. Tree verification is unsupported.
@@ -116,10 +118,12 @@ each at startup. First verify eager mode if CUDA graph capture fails. Stop on an
   A request cannot consume another's reservation. Waiting is FIFO. An older long request can
   delay smaller jobs. Finished text slots can reuse a whole matching prompt prefix with the
   same cache salt if the sliding state still fits. Images and videos always bypass reuse.
-  Short decode batches of 1, 2 and 4 can replay graphs. Longer sequences and other sizes run eagerly.
-- The CPU vision tower reads the checkpoint's BF16 tensors directly. The processor expands media
-  placeholders before counting. The TP ranks scatter the projected embeddings into their own
-  prefill chunks. Use inline images or one inline MP4 sampled to at most 32 frames. Remote URLs
+  Short decode batches of 1, 2, 4, 8 and 16 can replay graphs. One active slot has additional
+  graphs through 131,072 and the context ceiling. Uncaptured shapes run eagerly.
+- The processor expands media placeholders on CPU. Rank zero owns the BF16 vision tower, adapter,
+  projection and norm on its GPU. Only projected rows are broadcast. Unconsumed rows beyond a
+  shared 512 MiB retention budget are held in host memory. Use --vision cpu for comparison.
+  Use inline images or one inline MP4 sampled to at most 32 frames. Remote URLs
   need explicit --media-host entries. Local client file paths are disabled.
 - The service uses Basalt's Glimmer parser and API serializers. It supports Chat Completions,
   single-prompt Completions, stateless Responses, Messages, Messages token counts, tokenize,
@@ -138,3 +142,64 @@ answers, tool arguments, streamed events, concurrent isolation and cancellations
 Compare the same uncached prompts and seeds over HTTP. Record per-request time to first visible
 token, prompt and generated tokens per second, minimum single-stream rate, queue time, batch
 throughput, EOS and memory high water marks. Measure full-length capacity separately.
+
+## Tuning the isolated TP group
+
+- Set `--chunk 4096 --budget 2359808 --slots 32` for 9,218 global pages, a 25-page rolling
+  cache per slot, and 20,844,904,448 bytes of BF16 KV per rank. Two maximum reservations and
+  thirty 8,192-token reservations fit arithmetically. This does not predict throughput at that load.
+  Check rank zero's free memory after warming graphs and a representative image before increasing it.
+- `--comm ipc` requires FlashInfer with PcieIpcAllReduceWorkspace and working peer access. It
+  tunes 8 through 512 power-of-two rows, verifies each sum and uses NCCL for other shapes.
+  Set --ipc-cache to a writable machine-specific JSON path. Use --comm nccl to bypass IPC.
+- `--attention auto` requires the 22-argument FA2 varlen_fwd schema. Contiguous KV ranges get
+  exact bounds and bottom-right causal masking. Fragmented global ranges and wrapped local
+  windows use paged attention. Use --attention paged to force the latter.
+- `--tiles -1` compares 1 to 4 ordered prefill tiles at startup. It checks top candidates,
+  then uses the fastest worst-rank time. With multiple tiles, attention updates the KV in order
+  while the preceding tile's reductions run asynchronously. Small chunks stay on the direct path.
+  Use --tiles 1 for comparison. Tile boundaries can change BF16 rounding and sampled continuations.
+- `--speculative rejection --adaptive` probes the full block every 16 windows and shortens
+  verification after eight windows averaging fewer than three accepted guesses. --no-adaptive
+  fixes the width at 16. --draft-temperature only scales proposal temperature. --speculative match
+  uses the legacy verifier. Compare output tokens per window and latency alongside acceptance.
+  Accepted counts include verified positions even if the response ends partway through a window.
+- `--tune-linear` screens cuBLASLt BF16 projections against six real weight matrices per shape.
+  A plan must agree exactly on these probes on every rank and beat the worst-rank default by
+  at least 3%. Other shapes use PyTorch. This is a sampled check, not a guarantee for all inputs.
+
+## Four-L20 HTTP experiment, 2026-12-21
+
+The same 18 uncached xhigh prompts and seeds generated 384 tokens each (53,258 input, 6,912
+output including reasoning). Target temperature was 1, top-p 0.95, top-k 64. Input divides total
+prompt tokens by summed time to first visible content or reasoning. Output excludes each first
+token and divides the remaining tokens by summed stream durations after it. The concurrency
+column counts total output tokens per wall second for a separate synchronized burst of 32 clients,
+including prompt time. No workload used prefix cache hits for the speed figures.
+
+| Configuration | Input tok/s | Output tok/s | Range per request | At least 180 | 32-client tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prior paged service, CPU vision, match | 3364.21 | 127.33 | 84.88–217.12 | 1/18 | 262.26 |
+| IPC, GPU vision, rejection, adaptive, one tile | 3186.19 | 155.15 | 106.36–201.51 | 6/18 | 281.97 |
+| Three tiles, fixed 16 | 5270.84 | 144.48 | 110.72–199.06 | 2/18 | 382.40 |
+| Three tiles, adaptive | 5272.61 | 146.10 | 122.80–185.90 | 1/18 | 379.06 |
+| Three tiles, adaptive, proposal scale 0.8 | 5270.34 | 150.24 | 120.06–173.76 | 0/18 | 374.28 |
+
+All new runs used 4,096-token chunks, 2,359,808 global tokens, 32 slots, BF16 weights (merged
+adapter), BF16 KV and the DFlash 2 assistant. The final two tested --tune-linear. No custom
+matrix plan met the admission criteria. Retain --tiles 1 as a decode-oriented alternative.
+The prefill goal passed on the three-tile runs. The stable single-stream output goal remains
+open. These are sequential samples, not an ABBA test or evidence of model quality parity.
+
+Repeat the server invocation above with these additional flags for the combined configuration.
+
+~~~bash
+--chunk 4096 --budget 2359808 --slots 32 --tiles 3 --comm ipc --attention auto \
+    --vision cuda --speculative rejection --adaptive --draft-temperature 0.8 --tune-linear
+~~~
+
+With that configuration the 224-square green PNG request took 0.581 s and the eight-frame
+red MP4 request took 0.606 s after warmup, down from 9.855 s and 9.825 s with CPU vision.
+Both returned the requested color. A tool call round trip returned the injected result.
+A separate deterministic retrieval request with 130,816 input tokens recovered two markers
+in order. Its 4,989.92 prompt and 221.33 generated tokens/s are specific to that task.

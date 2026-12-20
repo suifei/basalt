@@ -37,3 +37,36 @@ extern "C" int sm89_shortlist(const float* rows, const float* hidden, const uint
     }
     return cudaGetLastError();
 }
+
+// One counter interval per verification attempt. A rejection can revisit an
+// absolute token position; its next attempt must not reuse the old draw.
+static __global__ void initialize_draws(bk::CandidateDraw* draws, const int64_t* seeds,
+                                        const int32_t* pos, const float* temp, float* probabilities,
+                                        float* uniforms, int n) {
+    const int b = blockIdx.x;
+    const int p = threadIdx.x;
+    const uint64_t seed = uint64_t(seeds[b]) ^ 0x517cc1b727220a95ULL;
+    const int64_t start = int64_t(pos[b]) * 32;
+    if (p == 0) {
+        draws[b] = bk::CandidateDraw{temp[b], seed, start, nullptr, probabilities + b * n * 16};
+    }
+    if (p <= n) {
+        float* row = uniforms + 2 * (b * (n + 1) + p);
+        row[0] = bk::philox_uniform(seed, start + p, bk::kPhiloxKeep);
+        row[1] = bk::philox_uniform(seed, start + p, bk::kPhiloxPick);
+    }
+}
+
+extern "C" int sm89_draft(const float* rows, const float* hidden, const uint16_t* pred,
+                          const uint16_t* succ, const int32_t* anchor, int32_t* ids,
+                          float* scratch, const int64_t* seeds, const int32_t* pos,
+                          const float* temp, float* probabilities, float* uniforms,
+                          int n, int slots, cudaStream_t stream) {
+    static_assert(sizeof(bk::CandidateDraw) <= 64);
+    if (n < 1 || n > 15 || slots < 1 || slots > 32) return int(cudaErrorInvalidValue);
+    auto* draws = reinterpret_cast<bk::CandidateDraw*>(scratch);
+    initialize_draws<<<slots, 32, 0, stream>>>(draws, seeds, pos, temp, probabilities, uniforms, n);
+    bk::candidate_path_slots(rows, 34, 16, hidden, pred, succ, 256, anchor, n, ids, scratch + slots * 16,
+                             slots, n * 34, n * 256, 1, n, stream, {}, draws);
+    return cudaGetLastError();
+}

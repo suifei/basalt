@@ -54,6 +54,7 @@ class Cache:
         self.slots = slots
         self.tokens = tokens
         self.chunk = chunk
+        self.linear = [None] * slots
         self.ring = pages(WINDOW + chunk + PAGE)
         self.table = torch.zeros((slots, pages(context + BLOCK)), device=device, dtype=torch.int32)
         self.seq = torch.arange(self.ring, device=device, dtype=torch.int32)
@@ -72,6 +73,7 @@ class Cache:
     def bind(self, slot, frames):
         if len(frames) > self.table.size(1):
             raise ValueError("oversized page reservation")
+        self.linear[slot] = frames[0] if all(f == frames[0] + j for j, f in enumerate(frames)) else None
         self.table[slot].zero_()
         self.table[slot, : len(frames)].copy_(self.table.new_tensor(frames))
 

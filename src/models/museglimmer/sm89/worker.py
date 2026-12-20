@@ -8,36 +8,103 @@ import torch
 import torch.distributed as dist
 
 from model import Muse
-from parity import check_gpu
+from fast import spans, start_ipc
+from media import DeviceVision
+from weights import BLOCK
+from parity import check_gpu, check_dense
 from scheduler import Scheduler
 from weights import BF, H, TP
 
 
 class Runner:
-    def __init__(self, model, eager):
-        self.model = model
-        self.dev = model.device
-        self.eager = eager
+    def __init__(self, model, eager, args=None):
+        self.model, self.dev, self.eager = model, model.device, eager
         self.graphs = {}
-        # Counter = absolute prediction position. Rejected drafts cannot advance another stream's RNG.
-        self.draws = torch.zeros((model.kv.slots, model.capacity), dtype=torch.float32, device=self.dev)
+        self.vision = None
+        self.lanes = getattr(args, "tiles", 1)
+        self.draft_temperature = getattr(args, "draft_temperature", 1.0)
+        self.adaptive = getattr(args, "adaptive", False)
+        self.draws, self.seeds = None, None
+        if getattr(args, "speculative", "match") == "rejection":
+            self.seeds = torch.zeros(model.kv.slots, dtype=torch.int64, device=self.dev)
+        else:
+            self.draws = torch.zeros((model.kv.slots, model.capacity), dtype=torch.float32, device=self.dev)
 
-    def decode(self, rows):
+    def step(self, buf, limit, width):
+        slot, pos, anchor = buf[:, :3].int().T.contiguous()
+        seeds = None if self.seeds is None else self.seeds.index_select(0, slot)
+        return self.model.step(
+            anchor, pos, slot, limit, buf[:, 3:], self.draws, width, seeds, self.draft_temperature
+        )
+
+    def decode(self, rows, width=BLOCK):
         b = len(rows)
-        limit = 8192 if max(r[1] for r in rows) < 8192 else self.model.capacity
+        end = max(r[1] for r in rows) + 1
+        limit = next((n for n in (8192, 131072) if end <= n), self.model.kv.context)
         data = torch.tensor([(s, p, a, *opts) for s, p, a, opts in rows], dtype=torch.float32, device=self.dev)
-
-        def step(buf):
-            slot, pos, anchor = buf[:, :3].int().T.contiguous()
-            return self.model.step(anchor, pos, slot, limit, buf[:, 3:], self.draws)
-
-        # Keep graph storage bounded. Don't capture on live KV: capture/replay also writes cache.
-        if self.eager or (b, limit) not in self.graphs:
-            return step(data)
-        graph, buf, out = self.graphs[b, limit]
+        graph = self.graphs.get((b, limit, width))
+        if graph is None:
+            return self.step(data, limit, width)
+        executable, buf, out = graph
         buf.copy_(data)
-        graph.replay()
+        executable.replay()
         return out
+
+    def select_prefill(self):
+        """Check top candidates before enabling communication overlap on this host."""
+        from pages import pages
+
+        m = self.model
+        n = min(m.kv.chunk, 2944)
+        if not self.lanes or n < 1536:
+            self.lanes = 1
+            return
+        tests = (1, 2, 3, 4) if self.lanes == -1 else (1, self.lanes)
+        if tests[-1] == 1:
+            return
+        m.kv.bind(0, list(range(pages(n + BLOCK))))
+        ids = (torch.arange(n, dtype=torch.int32, device=self.dev) % 200 + 256).contiguous()
+        t = ids.new_zeros(1)
+        views = spans(m.kv, 0, 0, n, self.dev) if m.varlen is not None else (None, None)
+
+        def probe(k):
+            if k == 1:
+                return m.forward(ids, t, 1, t, n, None, 128, views)
+            return m.prefill_overlap(ids, 0, 0, 1, None, 128, k)
+
+        times = []
+        for k in tests:
+            probe(k)
+            begin, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+            begin.record()
+            scores, top = probe(k)
+            end.record()
+            end.synchronize()
+            seconds = begin.elapsed_time(end) / 1000
+            if k == 1:
+                ref = set(top[0].tolist())
+                best = top[0, 0].item()
+            overlap = len(ref.intersection(top[0].tolist()))
+            if not scores.isfinite().all() or best not in top[0, :4] or overlap < 48:
+                raise RuntimeError(f"overlap prefill parity failed for {k} tiles, top64 overlap {overlap}")
+            times.append(seconds)
+            if not m.rank:
+                print(
+                    "prefill tiles",
+                    k,
+                    "rows",
+                    n,
+                    "tok/s",
+                    round(n / seconds, 2),
+                    "top64 overlap",
+                    overlap,
+                    flush=True,
+                )
+        if self.lanes == -1:
+            costs = torch.tensor(times, device=self.dev)
+            dist.all_reduce(costs, op=dist.ReduceOp.MAX)
+            self.lanes = tests[costs.argmin().item()]
+        print("selected prefill tiles", self.lanes, "rank", m.rank, flush=True)
 
     def warm(self, sizes):
         m = self.model
@@ -45,34 +112,46 @@ class Runner:
             m.kv.bind(i, [i])
         if self.eager:
             return
-        # Graphs use dynamic slot IDs, settings, actual lengths and block tables.
-        for b in sizes:
-            limit = 8192
+        shapes = [(b, 8192, BLOCK) for b in sizes]
+        for limit in sorted({8192, min(131072, m.kv.context), m.kv.context}):
+            if limit > 8192:
+                shapes.append((1, limit, BLOCK))
+            if self.adaptive:
+                shapes.append((1, limit, 8))
+        for b, limit, width in shapes:
             buf = torch.tensor([(i, 0, 1, 1.0, 0.95, 64.0) for i in range(b)], device=self.dev)
-
-            def step():
-                slot, pos, anchor = buf[:, :3].int().T.contiguous()
-                return m.step(anchor, pos, slot, limit, buf[:, 3:], self.draws)
-
             for _ in range(3):
-                step()
+                reference = self.step(buf, limit, width).clone()
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                out = step()
-            self.graphs[b, limit] = graph, buf, out
+                out = self.step(buf, limit, width)
+            graph.replay()
+            if not torch.equal(reference, out):
+                graph.reset()
+                raise RuntimeError(f"eager/graph divergence for {b}/{limit}/{width}")
+            self.graphs[b, limit, width] = graph, buf, out
         torch.cuda.synchronize()
 
     def __call__(self, command):
         kind, *args = command
         m = self.model
-        if kind == "bind":
-            m.kv.bind(*args)
+        if kind in ("bind", "forget"):
+            if self.vision is not None:
+                self.vision.forget(args[0])
+            if kind == "bind":
+                m.kv.bind(*args)
             return None
         if kind == "prefill":
             slot, off, tokens, last, keep, sampling, seed, count, media = args
             vision = None
-            if media is not None:
+            timed = media is not None and len(media) == 4
+            if timed:
+                begin, finish = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                begin.record()
+                vision = self.vision.chunk(slot, media)
+                finish.record()
+            elif media is not None:
                 idx, raw = media
                 vision = (
                     torch.tensor(idx, device=self.dev),
@@ -82,16 +161,30 @@ class Runner:
             def ints(v):
                 return torch.tensor(v, device=self.dev, dtype=torch.int32)
 
-            out = m.forward(ints(tokens), ints([off]), int(last), ints([slot]), off + len(tokens), vision, keep)
+            if self.lanes > 1 and len(tokens) >= 1536:
+                out = m.prefill_overlap(ints(tokens), slot, off, int(last), vision, keep, self.lanes)
+            else:
+                dense = (None, None)
+                if m.varlen is not None and len(tokens) >= 64:
+                    dense = spans(m.kv, slot, off, len(tokens), self.dev)
+                out = m.forward(
+                    ints(tokens), ints([off]), int(last), ints([slot]), off + len(tokens), vision, keep, dense
+                )
+            token = None
             if last:
                 offset = off + len(tokens) - 1
                 gen = None if seed is None else torch.Generator(device=self.dev).manual_seed(seed)
-                row = self.draws[slot, offset : offset + count + 16]
-                row.uniform_(generator=gen)
+                if self.seeds is not None:
+                    self.seeds[slot].fill_(seed)
+                    row = torch.rand(1, generator=gen, device=self.dev)
+                else:
+                    row = self.draws[slot, offset : offset + count + BLOCK]
+                    row.uniform_(generator=gen)
                 settings = torch.cat((torch.tensor([sampling], device=self.dev), row[:1, None]), 1)
-                return m.sample(out, settings).item()
-            torch.cuda.current_stream().synchronize()
-            return None
+                token = m.sample(out, settings).item()
+            else:
+                torch.cuda.current_stream().synchronize()
+            return (token, begin.elapsed_time(finish)) if timed else token
         if kind == "decode":
             return self.decode(*args).tolist()
         raise RuntimeError("unknown worker command")
@@ -101,6 +194,10 @@ class Runner:
         for graph, _, _ in self.graphs.values():
             graph.reset()
         self.graphs.clear()
+        if hasattr(self.model.linear, "close"):
+            self.model.linear.close()
+        if self.model.ipc is not None:
+            self.model.ipc.destroy()
 
 
 def worker(rank, args, init, pipe):
@@ -115,9 +212,36 @@ def worker(rank, args, init, pipe):
         with torch.cuda.stream(torch.cuda.Stream()), torch.inference_mode():
             check_gpu(args.library)
             model = Muse(args, rank)
-            runner = Runner(model, args.eager)
+            runner = Runner(model, args.eager, args)
+            if args.comm == "ipc":
+                model.ipc_sizes = (8, 16, 32, 64, 128, 256, 512)
+                with torch.inference_mode(False):
+                    model.ipc = start_ipc(args.ipc_cache, model.ipc_sizes, model.device)
+            if args.attention == "auto":
+                model.varlen = torch.ops._vllm_fa2_C.varlen_fwd.default
+                if len(model.varlen._schema.arguments) != 22:
+                    raise RuntimeError("unexpected varlen FA2 ABI")
+                check_dense(model, model.device)
+            if args.vision == "cuda":
+                # Do not let peers enter validation if the only tower failed to load.
+                loaded = torch.zeros(1, device=model.device, dtype=torch.int32)
+                try:
+                    runner.vision = DeviceVision(args.model, rank, model.device)
+                    loaded.fill_(1)
+                finally:
+                    dist.all_reduce(loaded, op=dist.ReduceOp.MIN)
+                if not loaded.item():
+                    raise RuntimeError("distributed vision initialization failed")
+            if args.tune_linear:
+                from linear import Linear
+
+                model.linear = Linear(model)
+                for field in ("qkv", "o", "gu", "down"):
+                    model.linear.tune([getattr(w, field) for w in model.m.layers[:6]])
             validate(model, args.oracle)
-            runner.warm([s for s in (1, 2, 4) if s <= args.slots])
+            runner.select_prefill()
+            runner.warm([s for s in (1, 2, 4, 8, 16) if s <= args.slots])
+            torch.cuda.empty_cache()
             torch.cuda.synchronize()
             pipe.send(("ready", torch.cuda.mem_get_info()[0]))
             while (cmd := pipe.recv()) is not None:
@@ -188,8 +312,11 @@ def workers(args):
                 print("rank", rank, "free bytes after warmup", free, flush=True)
 
             def dispatch(cmd):
-                for pipe in pipes:
-                    pipe.send(cmd)
+                peers = cmd
+                if cmd[0] == "prefill" and cmd[-1] is not None and len(cmd[-1]) == 4:
+                    peers = (*cmd[:-1], (*cmd[-1][:3], None))
+                for i, pipe in enumerate(pipes):
+                    pipe.send(cmd if i == 0 else peers)
                 return receive(pipes[0], 120)
 
             scheduler = Scheduler(args, dispatch)
